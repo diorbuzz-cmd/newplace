@@ -1,0 +1,953 @@
+import http.client
+import io
+import json
+import socket
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from naver_place_news.web_ui import (
+    HOST,
+    MAX_BODY_BYTES,
+    REQUEST_TIMEOUT_SECONDS,
+    WebUiHandler,
+    create_server,
+)
+from naver_place_news.store_research import (
+    FetchedPage,
+    StoreResearchService,
+    claim_id_for,
+    validate_public_place_url,
+)
+
+
+class FakeResearchService:
+    def research(self, url):
+        validate_public_place_url(url)
+        if url != "https://m.place.naver.com/restaurant/1234567890/home":
+            raise ValueError("unexpected URL")
+        result = {
+            "public_place_id": "1234567890",
+            "canonical_url": url,
+            "observed_at_utc": "2026-07-23T00:00:00Z",
+            "display_name": "해봄식당",
+            "category": "한식",
+            "description": "제철 채소와 집밥 메뉴를 준비합니다.",
+            "address": "서울시 종로구 한길 1",
+            "thumbnail_url": "https://search.pstatic.net/common/?type=f640_380&src=https%3A%2F%2Fldb-phinf.pstatic.net%2Fsafe.jpg",
+            "visitor_review_count": 6657,
+            "blog_review_count": 317,
+            "offerings": ["제철 비빔밥", "된장찌개"],
+            "source_claims": [
+                {"field": "NAME", "text": "해봄식당", "source_url": url, "evidence_type": "PUBLIC_PAGE"},
+                {"field": "CATEGORY", "text": "한식", "source_url": url, "evidence_type": "PUBLIC_PAGE"},
+                {"field": "DESCRIPTION", "text": "제철 채소와 집밥 메뉴를 준비합니다.", "source_url": url, "evidence_type": "PUBLIC_PAGE"},
+                {"field": "ADDRESS", "text": "서울시 종로구 한길 1", "source_url": url, "evidence_type": "PUBLIC_PAGE"},
+                {"field": "OFFERING", "text": "제철 비빔밥", "source_url": url, "evidence_type": "PUBLIC_PAGE"},
+                {"field": "OFFERING", "text": "된장찌개", "source_url": url, "evidence_type": "PUBLIC_PAGE"},
+            ],
+            "identity_keywords": ["한식", "제철 비빔밥"],
+            "keyword_reviews": [
+                {"keyword": "음식이 맛있어요", "count": 6657},
+                {"keyword": "재료가 신선해요", "count": 3620},
+            ],
+            "amenities": ["단체석", "포장", "예약", "주차"],
+            "ai_briefing": "제철 한식 메뉴와 편의 옵션을 갖춘 동네 식당입니다.",
+            "tone": "담백하고 친근하게",
+            "status": "NEEDS_CONFIRMATION",
+        }
+        for claim in result["source_claims"]:
+            claim["claim_id"] = claim_id_for(claim["field"], claim["text"], claim["source_url"])
+        return result
+
+    def research_visible_text(self, url, visible_text):
+        validate_public_place_url(url)
+        if "해봄식당" not in visible_text:
+            raise ValueError("unexpected visible text")
+        return {
+            "public_place_id": "2058545204",
+            "canonical_url": "https://map.naver.com/p/entry/place/2058545204",
+            "observed_at_utc": "2026-07-27T00:00:00Z",
+            "display_name": "해봄식당",
+            "category": "한식",
+            "description": "제철 채소와 집밥 메뉴를 준비합니다.",
+            "address": "서울시 종로구 한길 1",
+            "offerings": ["제철 비빔밥", "된장찌개"],
+            "source_claims": [],
+            "identity_keywords": ["한식", "제철 비빔밥", "된장찌개"],
+            "tone": "담백하고 친근하게",
+            "status": "OWNER_CONFIRMATION_REQUIRED",
+        }
+
+
+class InsufficientResearchService:
+    def research(self, url):
+        validate_public_place_url(url)
+        return {
+            "public_place_id": "2058545204",
+            "canonical_url": url,
+            "observed_at_utc": "2026-07-26T00:00:00Z",
+            "display_name": "",
+            "category": "",
+            "description": "",
+            "address": "",
+            "offerings": [],
+            "source_claims": [],
+            "identity_keywords": [],
+            "tone": "담백하고 친근하게",
+            "status": "INSUFFICIENT_PUBLIC_DATA",
+        }
+
+
+class InsufficientWithInvalidPlaceIdResearchService(InsufficientResearchService):
+    def __init__(self, public_place_id):
+        self.public_place_id = public_place_id
+
+    def research(self, url):
+        result = super().research(url)
+        result["public_place_id"] = self.public_place_id
+        return result
+
+
+class MultiStoreInsufficientResearchService:
+    def research(self, url):
+        validate_public_place_url(url)
+        public_place_id = url.split("/place/", 1)[1].split("?", 1)[0]
+        return {
+            "public_place_id": public_place_id,
+            "canonical_url": f"https://map.naver.com/p/entry/place/{public_place_id}",
+            "observed_at_utc": "2026-07-28T00:00:00Z",
+            "display_name": "",
+            "category": "",
+            "description": "",
+            "address": "",
+            "offerings": [],
+            "source_claims": [],
+            "identity_keywords": [],
+            "tone": "담백하고 친근하게",
+            "status": "INSUFFICIENT_PUBLIC_DATA",
+        }
+
+
+class FixtureFetcher:
+    def fetch(self, url):
+        validate_public_place_url(url)
+        html = '''<html><head>
+        <meta property="og:title" content="해봄식당 : 네이버">
+        <meta property="og:description" content="제철 재료로 한식 메뉴를 준비합니다.">
+        <script type="application/ld+json">{
+          "@graph": [
+            {"@type":"WebSite","name":"네이버 지도"},
+            {"@type":"Restaurant","name":"해봄식당","servesCuisine":"한식",
+             "address":"서울시 종로구 한길 1",
+             "makesOffer":{"itemOffered":{"@type":"MenuItem","name":"비빔밥"}}}
+          ]
+        }</script></head></html>'''
+        return FetchedPage(html, url)
+
+
+class WebUiTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=".")
+        self.server = create_server(
+            Path(self.temp.name) / "ui.sqlite3",
+            port=0,
+            research_service=FakeResearchService(),
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.temp.cleanup()
+
+    def request(self, method, path, body=None, headers=None, *, skip_host=False):
+        connection = http.client.HTTPConnection(HOST, self.port, timeout=3)
+        encoded = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        has_explicit_host = any(name.lower() == "host" for name in (headers or {}))
+        connection.putrequest(method, path, skip_host=skip_host or has_explicit_host)
+        for name, value in (headers or {}).items():
+            connection.putheader(name, value)
+        if encoded is not None and not any(name.lower() == "content-length" for name in (headers or {})):
+            connection.putheader("Content-Length", str(len(encoded)))
+        connection.endheaders(encoded)
+        response = connection.getresponse()
+        data = response.read()
+        result = response.status, dict(response.getheaders()), data
+        connection.close()
+        return result
+
+    def request_bytes(self, method, path, body, headers):
+        connection = http.client.HTTPConnection(HOST, self.port, timeout=5)
+        connection.putrequest(method, path, skip_host=any(name.lower() == "host" for name in headers))
+        for name, value in headers.items():
+            connection.putheader(name, value)
+        connection.putheader("Content-Length", str(len(body)))
+        connection.endheaders(body)
+        response = connection.getresponse()
+        data = response.read()
+        result = response.status, dict(response.getheaders()), data
+        connection.close()
+        return result
+
+    @property
+    def json_headers(self):
+        return {
+            "Host": f"127.0.0.1:{self.port}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+
+    @property
+    def generation_input(self):
+        return {
+            "material": "여름 신메뉴는 7월 1일부터 판매합니다. 재료 소진 시 조기 종료될 수 있습니다.",
+            "facts": "여름 신메뉴는 7월 1일부터 판매합니다.\n재료 소진 시 조기 종료될 수 있습니다.",
+            "forbidden_terms": "무조건, 최고",
+        }
+
+    def decode_json(self, data):
+        return json.loads(data.decode("utf-8"))
+
+    def research_payload(self, url):
+        return {"url": url}
+
+    def test_server_binds_only_to_loopback_constant(self):
+        self.assertEqual(HOST, "127.0.0.1")
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+
+    def test_create_server_can_wire_registered_api_runtime_into_default_research_service(self):
+        runtime = object()
+        server = create_server(Path(self.temp.name) / "runtime.sqlite3", port=0, api_runtime=runtime)
+        try:
+            self.assertIs(server.research_service.api_runtime, runtime)
+        finally:
+            server.server_close()
+
+    def test_contract_endpoint_exposes_frontend_backend_mismatch_markers(self):
+        status, _, body = self.request("GET", "/api/contract", headers={"Host": f"127.0.0.1:{self.port}"})
+        payload = self.decode_json(body)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["contract_version"], "LOCAL_UI_CONTRACT_V1")
+        self.assertEqual(payload["research_request_keys"], ["url"])
+        self.assertIn("marketing_brief", payload["research_response_keys"])
+        self.assertIn("place_url", payload["required_dom_ids"])
+        self.assertIn("store-thumbnail", payload["required_dom_ids"])
+        self.assertIn("one-line-identity", payload["required_dom_ids"])
+        self.assertIn("representative-items", payload["required_dom_ids"])
+        self.assertIn("customer-evidence", payload["required_dom_ids"])
+        self.assertIn("visit-context", payload["required_dom_ids"])
+        self.assertIn("owner_voice", payload["required_dom_ids"])
+        self.assertIn("har_file", payload["forbidden_dom_ids"])
+        self.assertIn("identity_description", payload["forbidden_dom_ids"])
+        self.assertIn("identity_address", payload["forbidden_dom_ids"])
+        self.assertFalse(payload["runtime_har_upload_required"])
+
+    def test_get_root_is_single_screen_with_accessible_safety_ui_and_security_headers(self):
+        status, headers, body = self.request("GET", "/", headers={"Host": f"127.0.0.1:{self.port}"})
+        text = body.decode("utf-8")
+        self.assertEqual(status, 200)
+        self.assertIn("자료", text)
+        self.assertIn("확인된 사실", text)
+        self.assertIn("금지어", text)
+        self.assertIn("1단계", text)
+        self.assertIn("2단계", text)
+        self.assertIn("3단계", text)
+        self.assertIn("승인·예약·게시하지 않습니다", text)
+        self.assertIn('type="radio"', text)
+        self.assertIn('<link rel="icon" href="data:,">', text)
+        self.assertNotIn('href="http', text)
+        self.assertNotIn('src="http', text)
+        self.assertNotIn("<script src=", text)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        self.assertIn('aria-current="step"', text)
+        self.assertIn('tabindex="-1"', text)
+        self.assertIn("generationSequence", text)
+        self.assertIn("selectedSaved", text)
+        self.assertIn("error.status===409", text)
+        self.assertIn("이미 저장된 초안입니다", text)
+        self.assertIn("prefers-reduced-motion: reduce", text)
+        self.assertIn("운영자 확인", text)
+        self.assertIn("candidate.operator_checks", text)
+        self.assertIn(".preview-card small{display:block;overflow-wrap:anywhere}", text)
+
+    def test_root_contains_url_only_template_research_flow_and_keeps_preview_controls(self):
+        status, _, body = self.request("GET", "/", headers={"Host": f"127.0.0.1:{self.port}"})
+        text = body.decode("utf-8")
+        self.assertEqual(status, 200)
+        for marker in (
+            'id="place_url"',
+            'id="research-form"',
+            'id="research-button" type="submit">매장정보 조사</button>',
+            'id="store-thumbnail"',
+            'id="store-name"',
+            'id="store-address"',
+            'id="visitor-review-count"',
+            'id="blog-review-count"',
+            'id="one-line-identity"',
+            'id="representative-items"',
+            'id="customer-evidence"',
+            'id="visit-context"',
+            'id="identity_tone"',
+            'id="owner_voice"',
+            'id="identity-form"',
+            'id="publish_year"',
+            "renderMarketingBrief(data.marketing_brief,data.identity_candidates)",
+            "PREVIEW_ONLY",
+            "이 정체성으로 12개월 초안 만들기",
+            "12개월 초안 생성은 다음 단계에서 연결됩니다",
+        ):
+            self.assertIn(marker, text)
+        self.assertEqual(text.count('id="place_url"'), 1)
+        for removed_marker in (
+            'id="har_file"',
+            'id="identity_description"',
+            'id="identity_address"',
+            "공개 소개",
+            "공개 주소",
+            "readHarFileBase64",
+            'id="bookmarklet-link"',
+            'id="visible_text"',
+            'id="visible-text-button"',
+            'id="network-capture-button"',
+            "브라우저 자동 수집",
+            "Live",
+        ):
+            self.assertNotIn(removed_marker, text)
+        self.assertIn("매번 HAR 파일을 첨부하지 않습니다", text)
+        self.assertIn("function resetIdentityPreview()", text)
+        self.assertIn("identityPreview=null", text)
+        self.assertIn("$('#identity-section').hidden=true", text)
+        self.assertIn("$('#monthly-results').replaceChildren()", text)
+        self.assertIn("OWNER_CONFIRMATION_REQUIRED", text)
+        self.assertIn("OWNER_FACTS_NEEDS_CONFIRMATION", text)
+        self.assertIn("URL에서 자동 확인하지 못했습니다", text)
+        self.assertIn("ownerEditableFields", text)
+        self.assertIn("display_name:$('#identity_name').value.trim()", text)
+        self.assertIn("category:$('#identity_category').value.trim()", text)
+        self.assertIn("offerings:splitTerms($('#identity_offerings').value)", text)
+        self.assertIn("tone:$('#identity_tone').value.trim()", text)
+        research_handler = text[text.index("$('#research-form').addEventListener"):]
+        self.assertLess(
+            research_handler.index("resetIdentityPreview()"),
+            research_handler.index("post('/api/research',{url"),
+        )
+
+    def test_old_public_store_research_routes_do_not_exist(self):
+        for path in (
+            "/api/research-har",
+            "/api/research-text",
+            "/api/research-network",
+        ):
+            with self.subTest(path=path):
+                status, _, _ = self.request("POST", path, {}, self.json_headers)
+                self.assertEqual(status, 404)
+
+    def test_url_only_template_research_endpoint_returns_identity_and_one_line_candidates(self):
+        url = "https://m.place.naver.com/restaurant/1234567890/home"
+
+        status, _, body = self.request(
+            "POST",
+            "/api/research",
+            self.research_payload(url),
+            self.json_headers,
+        )
+
+        self.assertEqual(status, 200)
+        payload = self.decode_json(body)
+        identity = payload["identity"]
+        candidates = payload["identity_candidates"]
+        marketing_brief = payload["marketing_brief"]
+        self.assertEqual(identity["status"], "NEEDS_CONFIRMATION")
+        self.assertEqual(identity["public_place_id"], "1234567890")
+        self.assertEqual(identity["display_name"], "해봄식당")
+        self.assertEqual(identity["category"], "한식")
+        self.assertEqual(identity["thumbnail_url"], "https://search.pstatic.net/common/?type=f640_380&src=https%3A%2F%2Fldb-phinf.pstatic.net%2Fsafe.jpg")
+        self.assertEqual(identity["visitor_review_count"], 6657)
+        self.assertEqual(identity["blog_review_count"], 317)
+        self.assertEqual(
+            identity["keyword_reviews"],
+            [
+                {"keyword": "음식이 맛있어요", "count": 6657},
+                {"keyword": "재료가 신선해요", "count": 3620},
+            ],
+        )
+        self.assertEqual(identity["amenities"], ["단체석", "포장", "예약", "주차"])
+        self.assertEqual(len(identity["research_id"]), 64)
+        self.assertEqual(payload["source_status"], "TEMPLATE_RESPONSE_VERIFIED")
+        self.assertEqual(len(candidates), 3)
+        self.assertEqual({candidate["angle"] for candidate in candidates}, {"대표성", "차별점", "방문이유"})
+        for candidate in candidates:
+            self.assertLessEqual(candidate["char_count"], 30)
+            self.assertEqual(candidate["char_count"], len(candidate["text"]))
+            self.assertTrue(candidate["evidence"])
+
+        self.assertEqual(
+            set(marketing_brief),
+            {
+                "one_line_identity",
+                "representative_items",
+                "customer_evidence",
+                "visit_context",
+                "marketing_inferences_to_verify",
+            },
+        )
+        self.assertEqual(marketing_brief["one_line_identity"]["label"], "한 줄 정체성")
+        self.assertEqual(marketing_brief["one_line_identity"]["text"], candidates[0]["text"])
+        self.assertLessEqual(marketing_brief["one_line_identity"]["char_count"], 30)
+        self.assertEqual(
+            marketing_brief["representative_items"],
+            {
+                "label": "대표 항목",
+                "items": [
+                    {"name": "제철 비빔밥", "type": "menu_or_service", "source": "registered_template_response"},
+                    {"name": "된장찌개", "type": "menu_or_service", "source": "registered_template_response"},
+                ],
+            },
+        )
+        self.assertEqual(
+            marketing_brief["customer_evidence"],
+            {
+                "label": "고객이 남긴 증거",
+                "keyword_reviews": [
+                    {"keyword": "음식이 맛있어요", "count": 6657},
+                    {"keyword": "재료가 신선해요", "count": 3620},
+                ],
+            },
+        )
+        self.assertEqual(marketing_brief["visit_context"]["label"], "편의·방문 상황")
+        self.assertEqual(marketing_brief["visit_context"]["amenities"], ["단체석", "포장", "예약", "주차"])
+        inferences = marketing_brief["marketing_inferences_to_verify"]
+        self.assertEqual(inferences["label"], "확인이 필요한 추론")
+        self.assertEqual(len(inferences["items"]), 3)
+        for item in inferences["items"]:
+            self.assertEqual(set(item), {"text", "reason", "confidence", "needs_confirmation"})
+            self.assertTrue(item["needs_confirmation"])
+            self.assertIn(item["confidence"], {"low", "medium", "high"})
+
+        status, _, body = self.request(
+            "POST",
+            "/api/calendar",
+            {
+                "identity": identity | {"confirmed": True},
+                "start_month": "2026-11",
+                "forbidden_terms": [],
+            },
+            self.json_headers,
+        )
+        calendar = self.decode_json(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(calendar["identity_evidence"], "PUBLIC_PAGE")
+        self.assertEqual(len(calendar["months"]), 3)
+
+    def test_research_rejects_har_payload_because_runtime_uses_registered_template(self):
+        status, _, body = self.request(
+            "POST",
+            "/api/research",
+            {"url": "https://map.naver.com/p/entry/place/2058545204", "har_base64": "abc"},
+            self.json_headers,
+        )
+
+        self.assertEqual(status, 400)
+        self.assertEqual(self.decode_json(body)["code"], "REQUEST_ERROR")
+
+    def test_har_research_rejects_invalid_url_with_public_url_code(self):
+        status, _, body = self.request(
+            "POST",
+            "/api/research",
+            self.research_payload("https://evil.example/p/entry/place/2058545204"),
+            self.json_headers,
+        )
+
+        self.assertEqual(status, 400)
+        self.assertEqual(self.decode_json(body)["code"], "INVALID_PUBLIC_PLACE_URL")
+
+    def test_research_then_confirmed_identity_generates_three_months_through_http(self):
+        url = "https://m.place.naver.com/restaurant/1234567890/home"
+        status, _, body = self.request("POST", "/api/research", self.research_payload(url), self.json_headers)
+        self.assertEqual(status, 200)
+        identity = self.decode_json(body)["identity"]
+        self.assertEqual(identity["status"], "NEEDS_CONFIRMATION")
+        self.assertEqual(identity["display_name"], "해봄식당")
+        self.assertEqual(len(identity["research_id"]), 64)
+
+        status, _, body = self.request(
+            "POST",
+            "/api/calendar",
+            {
+                "identity": identity | {"confirmed": True},
+                "start_month": "2026-11",
+                "forbidden_terms": ["최고", "무조건"],
+            },
+            self.json_headers,
+        )
+        self.assertEqual(status, 200)
+        calendar = self.decode_json(body)
+        self.assertEqual(calendar["scope"], "PREVIEW_ONLY")
+        self.assertEqual([item["year_month"] for item in calendar["months"]], ["2026-11", "2026-12", "2027-01"])
+        self.assertEqual(sum(len(item["candidates"]) for item in calendar["months"]), 9)
+
+    def test_calendar_without_confirmation_returns_identity_not_confirmed_code(self):
+        url = "https://m.place.naver.com/restaurant/1234567890/home"
+        _, _, body = self.request("POST", "/api/research", self.research_payload(url), self.json_headers)
+        identity = self.decode_json(body)["identity"]
+
+        status, _, body = self.request(
+            "POST",
+            "/api/calendar",
+            {"identity": identity, "start_month": "2026-11", "forbidden_terms": []},
+            self.json_headers,
+        )
+        error = self.decode_json(body)
+        self.assertEqual(status, 409)
+        self.assertEqual(error["code"], "IDENTITY_NOT_CONFIRMED")
+
+    def test_calendar_rejects_tampered_research_snapshot(self):
+        url = "https://m.place.naver.com/restaurant/1234567890/home"
+        _, _, body = self.request("POST", "/api/research", self.research_payload(url), self.json_headers)
+        identity = self.decode_json(body)["identity"]
+        mutations = {
+            "public_place_id": "9999999999",
+            "canonical_url": "https://m.place.naver.com/restaurant/9999999999/home",
+            "observed_at_utc": "2026-07-24T00:00:00Z",
+            "source_claims": [],
+            "status": "CONFIRMED",
+        }
+        for field, value in mutations.items():
+            with self.subTest(field=field):
+                tampered = identity | {field: value, "confirmed": True}
+                status, _, response_body = self.request(
+                    "POST",
+                    "/api/calendar",
+                    {"identity": tampered, "start_month": "2026-11", "forbidden_terms": []},
+                    self.json_headers,
+                )
+                error = self.decode_json(response_body)
+                self.assertEqual(status, 409)
+                self.assertEqual(error["code"], "RESEARCH_SNAPSHOT_MISMATCH")
+
+    def test_research_returns_machine_readable_invalid_url_code(self):
+        status, _, body = self.request(
+            "POST",
+            "/api/research",
+            self.research_payload("https://evil.example/place/123"),
+            self.json_headers,
+        )
+        error = self.decode_json(body)
+        self.assertEqual(status, 400)
+        self.assertEqual(error["code"], "INVALID_PUBLIC_PLACE_URL")
+
+    def test_research_maps_malformed_urls_to_invalid_url_without_internal_error(self):
+        malformed_urls = (
+            "https://[::1/restaurant/123/home",
+            "https://m.place.naver.com/restaurant/123/home\r\nX-Test: blocked",
+            "https://m.place.naver.com/restaurant/123/\x7fhome",
+            "https://m.place.naver.com/restaurant/123/raw space",
+            r"https://m.place.naver.com/restaurant/123/raw\path",
+            "https://m.place.naver.com/restaurant/123/한글",
+        )
+        for url in malformed_urls:
+            with self.subTest(url=repr(url)):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/research",
+                    self.research_payload(url),
+                    self.json_headers,
+                )
+                error = self.decode_json(body)
+                self.assertEqual(status, 400)
+                self.assertEqual(error["code"], "INVALID_PUBLIC_PLACE_URL")
+
+    def test_research_rejects_insufficient_data_without_a_numeric_place_id(self):
+        for public_place_id in (None, "", "not-numeric"):
+            with self.subTest(public_place_id=public_place_id):
+                self.server.research_service = InsufficientWithInvalidPlaceIdResearchService(public_place_id)
+                status, _, body = self.request(
+                    "POST",
+                    "/api/research",
+                    self.research_payload("https://map.naver.com/p/entry/place/2058545204"),
+                    self.json_headers,
+                )
+                error = self.decode_json(body)
+                self.assertEqual(status, 422)
+                self.assertEqual(error["code"], "INSUFFICIENT_PUBLIC_DATA")
+
+    def test_research_allows_bounded_owner_confirmation_when_public_identity_data_is_insufficient(self):
+        self.server.research_service = InsufficientResearchService()
+        url = "https://map.naver.com/p/entry/place/2058545204"
+        status, _, body = self.request(
+            "POST",
+            "/api/research",
+            self.research_payload(url),
+            self.json_headers,
+        )
+        identity = self.decode_json(body)["identity"]
+        self.assertEqual(status, 200)
+        self.assertEqual(identity["status"], "OWNER_CONFIRMATION_REQUIRED")
+        self.assertEqual(identity["public_place_id"], "2058545204")
+        self.assertEqual(identity["canonical_url"], url)
+        self.assertEqual(identity["source_claims"], [])
+        self.assertEqual(len(identity["research_id"]), 64)
+
+        owner_confirmed = identity | {
+            "display_name": "사용자 확인 매장",
+            "category": "사용자 확인 업종",
+            "description": "사용자가 확인한 공개 소개입니다.",
+            "address": "울산광역시 남구 확인로 1",
+            "offerings": ["체형 상담", "움직임 수업"],
+            "identity_keywords": ["회복", "움직임"],
+            "tone": "차분하고 전문적으로",
+            "confirmed": True,
+        }
+        captured = {}
+        calendar_generator = self.server.calendar_generator
+
+        class CapturingCalendarGenerator:
+            def generate(self, request):
+                captured["claims"] = request.identity.source_claims
+                return calendar_generator.generate(request)
+
+        self.server.calendar_generator = CapturingCalendarGenerator()
+        status, _, body = self.request(
+            "POST",
+            "/api/calendar",
+            {
+                "identity": owner_confirmed,
+                "start_month": "2026-11",
+                "forbidden_terms": [],
+            },
+            self.json_headers,
+        )
+        calendar = self.decode_json(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(calendar["identity_evidence"], "OWNER_CONFIRMED")
+        self.assertEqual(calendar["owner_facts_revision"], 1)
+        stored = self.server.repository.get_latest_owner_facts("2058545204")
+        self.assertEqual(stored["description"], "사용자가 확인한 공개 소개입니다.")
+        self.assertEqual(stored["offerings"], ["체형 상담", "움직임 수업"])
+        self.assertEqual({claim.evidence_type for claim in captured["claims"]}, {"OWNER_FACTS"})
+        combined = " ".join(
+            candidate["title"] + " " + candidate["body"]
+            for month in calendar["months"]
+            for candidate in month["candidates"]
+        )
+        self.assertIn("사용자 확인 매장", combined)
+        self.assertIn("사용자 확인 업종", combined)
+        self.assertIn("사용자가 확인한", combined)
+        self.assertNotIn("매장 소개에는", combined)
+        self.assertNotIn("매장 안내에서", combined)
+        operator_checks = {
+            check
+            for month in calendar["months"]
+            for candidate in month["candidates"]
+            for check in candidate["operator_checks"]
+        }
+        self.assertIn("사용자가 확인한 Owner Facts가 현재도 유효한지 확인", operator_checks)
+        self.assertNotIn("공개 정보가 현재도 유효한지 확인", operator_checks)
+
+    def test_research_marketing_brief_uses_representative_item_when_name_and_category_are_missing(self):
+        class PartialRegisteredRuntimeService:
+            def research(self, url):
+                validate_public_place_url(url)
+                return {
+                    "public_place_id": "2058545204",
+                    "canonical_url": "https://map.naver.com/p/entry/place/2058545204",
+                    "observed_at_utc": "2026-07-28T00:00:00Z",
+                    "display_name": "",
+                    "category": "",
+                    "description": "",
+                    "address": "",
+                    "offerings": ["막창", "떡볶이"],
+                    "source_claims": [],
+                    "identity_keywords": ["막창"],
+                    "keyword_reviews": [{"keyword": "음식이 맛있어요", "count": 1246}],
+                    "amenities": [],
+                    "ai_briefing": "사용자 리뷰를 바탕으로 주요 특징을 요약했습니다.",
+                    "tone": "담백하고 친근하게",
+                    "status": "INSUFFICIENT_PUBLIC_DATA",
+                }
+
+        self.server.research_service = PartialRegisteredRuntimeService()
+        status, _, body = self.request(
+            "POST",
+            "/api/research",
+            self.research_payload("https://map.naver.com/p/entry/place/2058545204"),
+            self.json_headers,
+        )
+        payload = self.decode_json(body)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["identity"]["status"], "OWNER_CONFIRMATION_REQUIRED")
+        self.assertEqual(payload["marketing_brief"]["one_line_identity"]["text"], "막창")
+        self.assertEqual(payload["marketing_brief"]["representative_items"]["items"][0]["name"], "막창")
+        self.assertEqual(payload["marketing_brief"]["customer_evidence"]["keyword_reviews"][0]["keyword"], "음식이 맛있어요")
+
+    def test_owner_confirmation_cannot_change_url_place_id_or_snapshot_fields(self):
+        self.server.research_service = InsufficientResearchService()
+        url = "https://map.naver.com/p/entry/place/2058545204"
+        _, _, body = self.request("POST", "/api/research", self.research_payload(url), self.json_headers)
+        identity = self.decode_json(body)["identity"]
+        owner_values = {
+            "display_name": "사용자 확인 매장",
+            "category": "사용자 확인 업종",
+            "description": "사용자가 확인한 소개",
+            "address": "사용자가 확인한 주소",
+            "offerings": ["사용자가 확인한 상품"],
+            "identity_keywords": ["사용자 확인"],
+            "tone": "차분하게",
+            "confirmed": True,
+        }
+        mutations = {
+            "public_place_id": "9999999999",
+            "canonical_url": "https://map.naver.com/p/entry/place/9999999999",
+            "observed_at_utc": "2026-07-27T00:00:00Z",
+            "source_claims": [{"untrusted": "claim"}],
+            "status": "NEEDS_CONFIRMATION",
+            "owner_facts_revision": 999,
+        }
+        for field, value in mutations.items():
+            with self.subTest(field=field):
+                status, _, response_body = self.request(
+                    "POST",
+                    "/api/calendar",
+                    {
+                        "identity": identity | owner_values | {field: value},
+                        "start_month": "2026-11",
+                        "forbidden_terms": [],
+                    },
+                    self.json_headers,
+                )
+                self.assertEqual(status, 409)
+                self.assertEqual(self.decode_json(response_body)["code"], "RESEARCH_SNAPSHOT_MISMATCH")
+
+    def test_saved_owner_facts_auto_fill_on_the_next_research_and_create_a_new_revision(self):
+        self.server.research_service = InsufficientResearchService()
+        url = "https://map.naver.com/p/entry/place/2058545204"
+        _, _, body = self.request("POST", "/api/research", self.research_payload(url), self.json_headers)
+        first = self.decode_json(body)["identity"]
+        first_confirmed = first | {
+            "display_name": "회복되는공간 울산본점",
+            "category": "체형교정",
+            "description": "움직임과 회복을 돕는 공간입니다.",
+            "address": "울산광역시 남구 예시로 1",
+            "offerings": ["체형 상담", "움직임 수업"],
+            "identity_keywords": ["회복", "움직임"],
+            "tone": "차분하고 전문적으로",
+            "confirmed": True,
+        }
+        status, _, body = self.request(
+            "POST",
+            "/api/calendar",
+            {"identity": first_confirmed, "start_month": "2026-11", "forbidden_terms": []},
+            self.json_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.decode_json(body)["owner_facts_revision"], 1)
+
+        status, _, body = self.request("POST", "/api/research", self.research_payload(url), self.json_headers)
+        loaded = self.decode_json(body)["identity"]
+        self.assertEqual(status, 200)
+        self.assertEqual(loaded["status"], "OWNER_FACTS_NEEDS_CONFIRMATION")
+        self.assertEqual(loaded["owner_facts_revision"], 1)
+        self.assertEqual(loaded["display_name"], "회복되는공간 울산본점")
+        self.assertEqual(loaded["description"], "움직임과 회복을 돕는 공간입니다.")
+        self.assertEqual(loaded["address"], "울산광역시 남구 예시로 1")
+        self.assertEqual(loaded["offerings"], ["체형 상담", "움직임 수업"])
+        self.assertEqual(loaded["identity_keywords"], ["회복", "움직임"])
+        self.assertEqual(loaded["tone"], "차분하고 전문적으로")
+
+        updated = loaded | {"tone": "따뜻하고 전문적으로", "confirmed": True}
+        status, _, body = self.request(
+            "POST",
+            "/api/calendar",
+            {"identity": updated, "start_month": "2026-12", "forbidden_terms": []},
+            self.json_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.decode_json(body)["owner_facts_revision"], 2)
+        self.assertEqual(
+            self.server.repository.get_latest_owner_facts("2058545204")["tone"],
+            "따뜻하고 전문적으로",
+        )
+
+    def test_two_store_owner_facts_are_isolated_across_a_b_a_url_reuse(self):
+        self.server.research_service = MultiStoreInsufficientResearchService()
+        urls = {
+            "1111111111": "https://map.naver.com/p/entry/place/1111111111",
+            "2222222222": "https://map.naver.com/p/entry/place/2222222222",
+        }
+
+        for place_id, name in (("1111111111", "A 매장"), ("2222222222", "B 매장")):
+            _, _, body = self.request("POST", "/api/research", self.research_payload(urls[place_id]), self.json_headers)
+            identity = self.decode_json(body)["identity"]
+            status, _, body = self.request(
+                "POST",
+                "/api/calendar",
+                {
+                    "identity": identity
+                    | {
+                        "display_name": name,
+                        "category": "확인 업종",
+                        "description": f"{name} 소개",
+                        "address": f"{name} 주소",
+                        "offerings": [f"{name} 메뉴"],
+                        "identity_keywords": [name],
+                        "tone": "담백하게",
+                        "confirmed": True,
+                    },
+                    "start_month": "2026-11",
+                    "forbidden_terms": [],
+                },
+                self.json_headers,
+            )
+            self.assertEqual(status, 200, body.decode("utf-8"))
+
+        status, _, body = self.request("POST", "/api/research", self.research_payload(urls["1111111111"]), self.json_headers)
+        reloaded_a = self.decode_json(body)["identity"]
+        self.assertEqual(status, 200)
+        self.assertEqual(reloaded_a["public_place_id"], "1111111111")
+        self.assertEqual(reloaded_a["display_name"], "A 매장")
+        self.assertNotEqual(reloaded_a["display_name"], "B 매장")
+        self.assertEqual(reloaded_a["owner_facts_revision"], 1)
+
+    def test_research_rejects_unknown_har_payload_key(self):
+        status, _, body = self.request(
+            "POST",
+            "/api/research",
+            {"url": "https://m.place.naver.com/restaurant/1234567890/home", "har_base64": "not base64!!!"},
+            self.json_headers,
+        )
+        error = self.decode_json(body)
+        self.assertEqual(status, 400)
+        self.assertEqual(error["code"], "REQUEST_ERROR")
+
+    def test_generate_returns_exactly_three_candidates_through_loopback_http(self):
+        status, _, body = self.request("POST", "/api/generate", self.generation_input, self.json_headers)
+        payload = self.decode_json(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["state"], "GENERATED")
+        self.assertEqual(len(payload["candidates"]), 3)
+        self.assertEqual({item["candidate_id"] for item in payload["candidates"]},
+                         {"candidate-1", "candidate-2", "candidate-3"})
+
+    def test_select_returns_selected_title_body_and_draft_state(self):
+        _, _, generated_body = self.request("POST", "/api/generate", self.generation_input, self.json_headers)
+        generated = self.decode_json(generated_body)
+        selected_input = {"generation_id": generated["generation_id"], "candidate_id": "candidate-2"}
+        status, _, body = self.request("POST", "/api/select", selected_input, self.json_headers)
+        payload = self.decode_json(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["state"], "DRAFT")
+        self.assertEqual(payload["title"], generated["candidates"][1]["title"])
+        self.assertEqual(payload["body"], generated["candidates"][1]["body"])
+        self.assertTrue(payload["draft_id"])
+
+        duplicate_status, _, duplicate_body = self.request(
+            "POST", "/api/select", selected_input, self.json_headers
+        )
+        self.assertEqual(duplicate_status, 409)
+        self.assertIn("이미", self.decode_json(duplicate_body)["error"])
+
+    def test_publish_approve_schedule_and_all_other_routes_do_not_exist(self):
+        for method, path in (("POST", "/api/publish"), ("POST", "/api/approve"),
+                             ("POST", "/api/schedule"), ("GET", "/api/generate"),
+                             ("GET", "/missing"), ("OPTIONS", "/"), ("PUT", "/")):
+            with self.subTest(method=method, path=path):
+                headers = self.json_headers if method == "POST" else {"Host": f"127.0.0.1:{self.port}"}
+                status, _, _ = self.request(method, path, {} if method == "POST" else None, headers)
+                self.assertEqual(status, 404)
+
+    def test_rejects_wrong_host_and_cross_origin(self):
+        status, _, body = self.request(
+            "GET", "/", headers={"Host": "localhost:8765"}, skip_host=True
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("요청", self.decode_json(body)["error"])
+
+        headers = self.json_headers | {"Origin": "http://evil.example"}
+        status, _, body = self.request("POST", "/api/generate", self.generation_input, headers)
+        self.assertEqual(status, 403)
+        self.assertIn("요청", self.decode_json(body)["error"])
+
+    def test_cross_origin_rejection_drains_only_the_declared_request_body(self):
+        body = json.dumps(self.generation_input, ensure_ascii=False).encode("utf-8")
+        handler = object.__new__(WebUiHandler)
+        handler.command = "POST"
+        handler.server = SimpleNamespace(server_address=(HOST, self.port))
+        handler.headers = {
+            "Host": f"{HOST}:{self.port}",
+            "Origin": "http://evil.example",
+            "Content-Length": str(len(body)),
+        }
+        handler.rfile = io.BytesIO(body + b"NEXT")
+        errors = []
+        handler._json_error = lambda status, message, code="REQUEST_ERROR": errors.append((status, message, code))
+
+        self.assertFalse(handler._trusted_request())
+        self.assertEqual(handler.rfile.read(), b"NEXT")
+        self.assertEqual(errors, [(403, "허용되지 않은 요청입니다.", "REQUEST_ERROR")])
+
+    def test_rejects_non_json_wrong_keys_and_malformed_json_without_traceback(self):
+        headers = self.json_headers | {"Content-Type": "text/plain"}
+        status, _, body = self.request("POST", "/api/generate", self.generation_input, headers)
+        self.assertEqual(status, 415)
+
+        status, _, body = self.request("POST", "/api/generate", self.generation_input | {"secret": "do-not-leak"}, self.json_headers)
+        payload_text = body.decode("utf-8")
+        self.assertEqual(status, 400)
+        self.assertNotIn("do-not-leak", payload_text)
+        self.assertNotIn("Traceback", payload_text)
+        self.assertIn("error", self.decode_json(body))
+
+        connection = http.client.HTTPConnection(HOST, self.port, timeout=3)
+        connection.request("POST", "/api/generate", body=b"{broken", headers=self.json_headers)
+        response = connection.getresponse()
+        malformed = response.read().decode("utf-8")
+        connection.close()
+        self.assertEqual(response.status, 400)
+        self.assertNotIn("Traceback", malformed)
+
+    def test_rejects_body_over_one_mib_before_reading_it(self):
+        self.assertEqual(MAX_BODY_BYTES, 1024 * 1024)
+        headers = self.json_headers | {"Content-Length": str(MAX_BODY_BYTES + 1)}
+        status, _, body = self.request("POST", "/api/generate", None, headers)
+        self.assertEqual(status, 413)
+        self.assertIn("error", self.decode_json(body))
+
+    def test_incomplete_request_body_times_out_instead_of_holding_thread(self):
+        self.assertLessEqual(REQUEST_TIMEOUT_SECONDS, 2)
+        request = (
+            f"POST /api/generate HTTP/1.0\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 100\r\n\r\n{"
+        ).encode("ascii")
+        with socket.create_connection((HOST, self.port), timeout=3) as client:
+            client.settimeout(3)
+            client.sendall(request)
+            response = b""
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+        self.assertIn(b" 408 ", response.split(b"\r\n", 1)[0])
+
+    def test_incomplete_request_headers_are_closed_by_server_timeout(self):
+        with socket.create_connection((HOST, self.port), timeout=3) as client:
+            client.settimeout(REQUEST_TIMEOUT_SECONDS + 1)
+            client.sendall(b"GET / HTTP/1.0\r\nHost:")
+            self.assertEqual(client.recv(1), b"")
+
+
+if __name__ == "__main__":
+    unittest.main()

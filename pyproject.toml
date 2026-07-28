@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "naver-place-news"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+naver-place-news = "naver_place_news.cli:main"
+naver-place-news-ui = "naver_place_news.web_ui:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/naver_place_news"]

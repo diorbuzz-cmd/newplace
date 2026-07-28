@@ -1,0 +1,43 @@
+# Python/cache/build artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Browser/network captures and local runtime state
+*.har
+var/*
+!var/har-observations/
+var/har-observations/*
+!var/har-observations/.gitkeep
+tmp*/
+reports/
+spikes/
+
+# Private planning/operations notes should stay outside the public tree
+GOAL.md
+PLAN.md
+현재-작업-인계.md
+agents/*
+!agents/evidence-collector.md
+docs/superpowers/
+docs/policy/
+docs/운영안내/

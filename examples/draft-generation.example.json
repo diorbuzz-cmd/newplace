@@ -1,0 +1,23 @@
+{
+  "store_id": "my-store",
+  "source_materials": [
+    {
+      "source_id": "user-material-1",
+      "text": "여름 신메뉴는 7월 1일부터 판매합니다. 재료 소진 시 조기 종료될 수 있습니다."
+    }
+  ],
+  "facts": [
+    {
+      "fact_id": "fact-1",
+      "text": "여름 신메뉴는 7월 1일부터 판매합니다.",
+      "source_ids": ["user-material-1"]
+    },
+    {
+      "fact_id": "fact-2",
+      "text": "재료 소진 시 조기 종료될 수 있습니다.",
+      "source_ids": ["user-material-1"]
+    }
+  ],
+  "forbidden_terms": ["무조건", "최고"],
+  "publish_at": null
+}
