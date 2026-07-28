@@ -1,4 +1,15 @@
-# Python/cache/build artifacts
+# Raw browser captures may contain credentials and personal data.
+*.har
+
+# Local secrets and credentials.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# Python/cache/build artifacts.
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -12,32 +23,13 @@ dist/
 .venv/
 venv/
 
-# Local secrets and credentials
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-*.crt
-*.p12
-*.pfx
-
-# Browser/network captures and local runtime state
-*.har
-var/*
-!var/har-observations/
-var/har-observations/*
-!var/har-observations/.gitkeep
-tmp*/
+# Internal review reports and throwaway experiments are not needed for the
+# shared runnable project and may contain local operational context.
 reports/
 spikes/
 
-# Private planning/operations notes should stay outside the public tree
-GOAL.md
-PLAN.md
-현재-작업-인계.md
-agents/*
-!agents/evidence-collector.md
-docs/superpowers/
-docs/policy/
-docs/운영안내/
+# Local runtime state, screenshots, browser profiles, sanitized registries,
+# and other generated artifacts. Keep only the reviewed runtime template.
+var/*
+!var/registered-public-place-api-template.json
+tmp*/

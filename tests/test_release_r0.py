@@ -65,7 +65,7 @@ class ReleaseR0Tests(unittest.TestCase):
                 "health_scope": "PROCESS_LIVENESS_ONLY",
                 "readiness_status": "NOT_IMPLEMENTED",
                 "release_gate": "R0",
-                "preview_months": 3,
+                "preview_months": 12,
                 "preview_candidates_per_month": 3,
                 "publish_enabled": False,
                 "external_submit_enabled": False,

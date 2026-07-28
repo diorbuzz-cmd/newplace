@@ -8,7 +8,6 @@ import socket
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from html import unescape
 from html.parser import HTMLParser
 from http.client import HTTPSConnection
 from typing import Callable
@@ -155,7 +154,6 @@ class StoreIdentityPreview:
     category: str
     description: str
     address: str
-    thumbnail_url: str
     visitor_review_count: int | None
     blog_review_count: int | None
     offerings: tuple[str, ...]
@@ -174,7 +172,6 @@ class StoreIdentityPreview:
             "category": self.category,
             "description": self.description,
             "address": self.address,
-            "thumbnail_url": self.thumbnail_url,
             "visitor_review_count": self.visitor_review_count,
             "blog_review_count": self.blog_review_count,
             "offerings": list(self.offerings),
@@ -339,15 +336,32 @@ class StoreResearchService:
         safe_url = validate_public_place_url(url)
         if self.api_runtime is not None:
             research = getattr(self.api_runtime, "research")
-            result = research(safe_url)
+            try:
+                result = research(safe_url)
+            except Exception as exc:
+                if not _is_registered_runtime_unavailable(exc):
+                    raise
+                return self._public_html_or_owner_confirmation_result(safe_url, allow_pcmap_fallback=True)
             if type(result) is not dict:
                 raise ValueError("registered API runtime returned an invalid result")
             return self._enrich_registered_result_with_public_html(safe_url, result)
+        return self._public_html_or_owner_confirmation_result(safe_url)
+
+    def _public_html_or_owner_confirmation_result(
+        self, safe_url: str, *, allow_pcmap_fallback: bool = False
+    ) -> dict[str, object]:
         observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if _is_disallowed_automatic_fetch_url(safe_url):
             canonical_url = canonical_public_place_url(safe_url)
+            public_place_id = extract_public_place_id(canonical_url)
+            if allow_pcmap_fallback and public_place_id is not None:
+                try:
+                    page = self.fetcher.fetch(_pcmap_home_url(public_place_id))
+                    return extract_store_identity(page.html, page.final_url, observed_at).to_dict()
+                except (InvalidPublicPlaceUrl, PublicPageUnavailable, ValueError):
+                    pass
             return extract_store_identity("", canonical_url, observed_at).to_dict()
-        page = self.fetcher.fetch(url)
+        page = self.fetcher.fetch(safe_url)
         return extract_store_identity(page.html, page.final_url, observed_at).to_dict()
 
     def research_visible_text(self, url: str, visible_text: str) -> dict[str, object]:
@@ -356,7 +370,7 @@ class StoreResearchService:
 
     def _enrich_registered_result_with_public_html(self, source_url: str, result: dict[str, object]) -> dict[str, object]:
         if not _needs_public_html_enrichment(result):
-            return result
+            return _without_image_fields(result)
         public_place_id = result.get("public_place_id")
         observed_at = result.get("observed_at_utc")
         if type(public_place_id) is not str or not public_place_id.isdigit() or type(observed_at) is not str:
@@ -365,9 +379,9 @@ class StoreResearchService:
             page = self.fetcher.fetch(_pcmap_home_url(public_place_id))
             public_identity = extract_store_identity(page.html, page.final_url, observed_at).to_dict()
         except (InvalidPublicPlaceUrl, PublicPageUnavailable, ValueError):
-            return result
+            return _without_image_fields(result)
         enriched = dict(result)
-        for key in ("display_name", "category", "description", "address", "thumbnail_url"):
+        for key in ("display_name", "category", "description", "address"):
             if not enriched.get(key) and public_identity.get(key):
                 enriched[key] = public_identity[key]
         for key in ("visitor_review_count", "blog_review_count"):
@@ -392,7 +406,21 @@ class StoreResearchService:
         )
         if enriched.get("display_name") and enriched.get("category"):
             enriched["status"] = "NEEDS_CONFIRMATION"
-        return enriched
+        return _without_image_fields(enriched)
+
+
+def _without_image_fields(result: dict[str, object]) -> dict[str, object]:
+    cleaned = dict(result)
+    cleaned.pop("thumbnail_url", None)
+    return cleaned
+
+
+def _is_registered_runtime_unavailable(exc: Exception) -> bool:
+    try:
+        from .registered_place_api_runtime import RegisteredPlaceApiRuntimeError
+    except ImportError:
+        return False
+    return isinstance(exc, RegisteredPlaceApiRuntimeError)
 
 
 class _MetadataParser(HTMLParser):
@@ -576,26 +604,6 @@ def _nonnegative_int_from_dict(item: dict[str, object] | None, key: str) -> int 
     return None
 
 
-def _safe_thumbnail_url(value: object) -> str:
-    if type(value) is not str:
-        return ""
-    url = unescape(value.strip())
-    if not url or any(ord(character) <= 32 or ord(character) == 127 for character in url):
-        return ""
-    try:
-        parsed = urlsplit(url)
-    except (ValueError, UnicodeError):
-        return ""
-    hostname = parsed.hostname or ""
-    if parsed.scheme != "https" or parsed.username or parsed.password or parsed.fragment:
-        return ""
-    if hostname == "search.pstatic.net" and parsed.path == "/common/":
-        return url
-    if hostname == "ldb-phinf.pstatic.net":
-        return url
-    return ""
-
-
 def _string_list_from_dict(item: dict[str, object], key: str) -> tuple[str, ...]:
     value = item.get(key)
     if type(value) is not list:
@@ -633,7 +641,6 @@ def extract_store_identity(html: str, final_url: str, observed_at_utc: str) -> S
     address = _first_address(business_objects) or _first_text(place_detail_objects, "roadAddress") or _first_text(place_detail_objects, "address")
     offerings = _collect_offerings(business_objects)
     amenities = _string_list_from_dict(place_detail, "conveniences") if place_detail is not None else ()
-    thumbnail_url = _safe_thumbnail_url(parser.meta.get("og:image", ""))
     visitor_review_count = _nonnegative_int_from_dict(place_detail, "visitorReviewsTotal")
     blog_review_count = _nonnegative_int_from_dict(place_detail, "cafeBlogReviewsTotal")
 
@@ -670,7 +677,6 @@ def extract_store_identity(html: str, final_url: str, observed_at_utc: str) -> S
         category=category,
         description=description,
         address=address,
-        thumbnail_url=thumbnail_url,
         visitor_review_count=visitor_review_count,
         blog_review_count=blog_review_count,
         offerings=offerings,
@@ -722,7 +728,6 @@ def extract_store_identity_from_visible_text(
         category=category,
         description=description,
         address=address,
-        thumbnail_url="",
         visitor_review_count=None,
         blog_review_count=None,
         offerings=offerings,

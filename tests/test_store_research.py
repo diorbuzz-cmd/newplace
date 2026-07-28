@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import naver_place_news.store_research as store_research
 
+from naver_place_news.registered_place_api_runtime import RegisteredPlaceApiRuntimeError
 from naver_place_news.store_research import (
     InvalidPublicPlaceUrl,
     PublicPageUnavailable,
@@ -442,6 +443,30 @@ class PublicPlaceFetcherTests(unittest.TestCase):
         self.assertEqual(result["keyword_reviews"], [{"keyword": "음식이 맛있어요", "count": 6657}])
         self.assertEqual(result["amenities"], ["포장", "예약"])
 
+    def test_research_service_falls_back_to_pcmap_public_html_when_runtime_templates_fail(self):
+        html = '''<html><head>
+        <meta property="og:title" content="막삼가 을지로 : 네이버">
+        <meta property="og:description" content="을지로3가역 인근 막창 전문점입니다.">
+        <script type="application/ld+json">{"@type":"Restaurant","name":"막삼가 을지로","servesCuisine":"육류,고기요리"}</script>
+        </head></html>'''.encode("utf-8")
+
+        class FailingRuntime:
+            def research(self, url):
+                raise RegisteredPlaceApiRuntimeError("all runtime templates failed")
+
+        url = "https://map.naver.com/p/entry/place/2058545204"
+        service = StoreResearchService(
+            fetcher=self.fetcher(FakeResponse(html, "https://pcmap.place.naver.com/restaurant/2058545204/home")),
+            api_runtime=FailingRuntime(),
+        )
+        result = service.research(url)
+
+        self.assertEqual(result["status"], "NEEDS_CONFIRMATION")
+        self.assertEqual(result["public_place_id"], "2058545204")
+        self.assertEqual(result["display_name"], "막삼가 을지로")
+        self.assertEqual(result["category"], "육류,고기요리")
+        self.assertEqual({claim["field"] for claim in result["source_claims"]}, {"NAME", "CATEGORY", "DESCRIPTION"})
+
     def test_extracts_pcmap_place_detail_base_identity_fields(self):
         apollo_state = {
             "PlaceDetailBase:2058545204": {
@@ -474,7 +499,7 @@ class PublicPlaceFetcherTests(unittest.TestCase):
         self.assertEqual(result.category, "육류,고기요리")
         self.assertEqual(result.description, "을지로 막창 맛집 막삼가는 을지로3가역 2호선 11번출구에서 도보 단 1분 거리에 위치해 있습니다.")
         self.assertEqual(result.address, "서울 중구 수표로 48-1 1,2층")
-        self.assertEqual(result.thumbnail_url, "https://search.pstatic.net/common/?type=f640_380&src=https%3A%2F%2Fldb-phinf.pstatic.net%2Fsafe.jpg")
+        self.assertNotIn("thumbnail_url", result.to_dict())
         self.assertEqual(result.visitor_review_count, 1289)
         self.assertEqual(result.blog_review_count, 1128)
         self.assertEqual(result.status, "NEEDS_CONFIRMATION")
@@ -532,7 +557,7 @@ class PublicPlaceFetcherTests(unittest.TestCase):
         self.assertEqual(result["category"], "육류,고기요리")
         self.assertEqual(result["description"], "을지로3가역 인근 막창 전문점입니다.")
         self.assertEqual(result["address"], "서울 중구 수표로 48-1 1,2층")
-        self.assertEqual(result["thumbnail_url"], "https://search.pstatic.net/common/?type=f640_380&src=https%3A%2F%2Fldb-phinf.pstatic.net%2Fsafe.jpg")
+        self.assertNotIn("thumbnail_url", result)
         self.assertEqual(result["visitor_review_count"], 1289)
         self.assertEqual(result["blog_review_count"], 1128)
         self.assertEqual(result["offerings"], ["막창", "떡볶이"])

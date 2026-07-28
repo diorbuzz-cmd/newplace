@@ -13,8 +13,11 @@ from naver_place_news.web_ui import (
     MAX_BODY_BYTES,
     REQUEST_TIMEOUT_SECONDS,
     WebUiHandler,
+    _marketing_brief,
+    _one_line_identity_candidates,
     create_server,
 )
+from naver_place_news.registered_place_api_runtime import RegisteredPlaceApiRuntimeError
 from naver_place_news.store_research import (
     FetchedPage,
     StoreResearchService,
@@ -238,12 +241,19 @@ class WebUiTests(unittest.TestCase):
         self.assertEqual(payload["research_request_keys"], ["url"])
         self.assertIn("marketing_brief", payload["research_response_keys"])
         self.assertIn("place_url", payload["required_dom_ids"])
-        self.assertIn("store-thumbnail", payload["required_dom_ids"])
         self.assertIn("one-line-identity", payload["required_dom_ids"])
         self.assertIn("representative-items", payload["required_dom_ids"])
         self.assertIn("customer-evidence", payload["required_dom_ids"])
         self.assertIn("visit-context", payload["required_dom_ids"])
+        self.assertIn("news-material-cards", payload["required_dom_ids"])
         self.assertIn("owner_voice", payload["required_dom_ids"])
+        self.assertIn("calendar-status-pass", payload["required_dom_ids"])
+        self.assertIn("calendar-modal", payload["required_dom_ids"])
+        self.assertIn("modal-register-button", payload["required_dom_ids"])
+        self.assertNotIn("store-thumbnail", payload["required_dom_ids"])
+        self.assertNotIn("modal-image", payload["required_dom_ids"])
+        self.assertIn("news_material_cards", payload["marketing_brief_sections"])
+        self.assertNotIn("marketing_formula_sentences", payload["marketing_brief_sections"])
         self.assertIn("har_file", payload["forbidden_dom_ids"])
         self.assertIn("identity_description", payload["forbidden_dom_ids"])
         self.assertIn("identity_address", payload["forbidden_dom_ids"])
@@ -269,6 +279,7 @@ class WebUiTests(unittest.TestCase):
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(headers["Referrer-Policy"], "no-referrer")
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        self.assertNotIn("pstatic", headers["Content-Security-Policy"])
         self.assertIn('aria-current="step"', text)
         self.assertIn('tabindex="-1"', text)
         self.assertIn("generationSequence", text)
@@ -288,7 +299,6 @@ class WebUiTests(unittest.TestCase):
             'id="place_url"',
             'id="research-form"',
             'id="research-button" type="submit">매장정보 조사</button>',
-            'id="store-thumbnail"',
             'id="store-name"',
             'id="store-address"',
             'id="visitor-review-count"',
@@ -297,16 +307,36 @@ class WebUiTests(unittest.TestCase):
             'id="representative-items"',
             'id="customer-evidence"',
             'id="visit-context"',
+            'id="news-material-cards"',
             'id="identity_tone"',
             'id="owner_voice"',
             'id="identity-form"',
             'id="publish_year"',
+            'id="calendar-status-pass"',
+            'id="calendar-status-edited"',
+            'id="calendar-status-blocked"',
+            'id="calendar-modal"',
+            'id="modal-title"',
+            'id="modal-register-button"',
             "renderMarketingBrief(data.marketing_brief,data.identity_candidates)",
+            "renderNewsMaterialCards",
+            "12개월 새소식 소재",
+            "const identityKeywords=Array.isArray(identityPreview.identity_keywords)",
+            "source_claims:Array.isArray(identityPreview.source_claims)?identityPreview.source_claims:[]",
+            "openCalendarModal(month)",
+            "스마트플레이스 미리보기",
+            "네이버에 발행하지 않음",
+            "각 초안의 근거와 QA를 확인하고",
             "PREVIEW_ONLY",
             "이 정체성으로 12개월 초안 만들기",
-            "12개월 초안 생성은 다음 단계에서 연결됩니다",
+            "post('/api/calendar'",
+            "error.code=data.code||''",
+            "refreshIdentityForCalendar()",
+            "error.code==='RESEARCH_SNAPSHOT_MISMATCH'",
+            "조사 결과를 새로 확인하는 중입니다",
         ):
             self.assertIn(marker, text)
+        self.assertNotIn("12개월 초안 생성은 다음 단계에서 연결됩니다", text)
         self.assertEqual(text.count('id="place_url"'), 1)
         for removed_marker in (
             'id="har_file"',
@@ -319,8 +349,21 @@ class WebUiTests(unittest.TestCase):
             'id="visible_text"',
             'id="visible-text-button"',
             'id="network-capture-button"',
+            'id="store-thumbnail"',
+            'id="store-thumbnail-img"',
+            'id="modal-image"',
             "브라우저 자동 수집",
             "Live",
+            "이미지 최대 5장",
+            "이미지 미사용",
+            "marketing-formula-sentences",
+            "마케팅 공식 문장 3개",
+            "item.draft_direction",
+            "item.title_candidates",
+            "item.label||",
+            "item.mood",
+            "근거: ",
+            "return {...identityPreview",
         ):
             self.assertNotIn(removed_marker, text)
         self.assertIn("매번 HAR 파일을 첨부하지 않습니다", text)
@@ -335,7 +378,9 @@ class WebUiTests(unittest.TestCase):
         self.assertIn("display_name:$('#identity_name').value.trim()", text)
         self.assertIn("category:$('#identity_category').value.trim()", text)
         self.assertIn("offerings:splitTerms($('#identity_offerings').value)", text)
-        self.assertIn("tone:$('#identity_tone').value.trim()", text)
+        self.assertIn("ownerVoice=$('#owner_voice').value.trim()", text)
+        self.assertIn("tone=$('#identity_tone').value.trim()", text)
+        self.assertIn("tone:[ownerVoice,tone].filter(Boolean).join", text)
         research_handler = text[text.index("$('#research-form').addEventListener"):]
         self.assertLess(
             research_handler.index("resetIdentityPreview()"),
@@ -371,7 +416,7 @@ class WebUiTests(unittest.TestCase):
         self.assertEqual(identity["public_place_id"], "1234567890")
         self.assertEqual(identity["display_name"], "해봄식당")
         self.assertEqual(identity["category"], "한식")
-        self.assertEqual(identity["thumbnail_url"], "https://search.pstatic.net/common/?type=f640_380&src=https%3A%2F%2Fldb-phinf.pstatic.net%2Fsafe.jpg")
+        self.assertNotIn("thumbnail_url", identity)
         self.assertEqual(identity["visitor_review_count"], 6657)
         self.assertEqual(identity["blog_review_count"], 317)
         self.assertEqual(
@@ -398,6 +443,7 @@ class WebUiTests(unittest.TestCase):
                 "representative_items",
                 "customer_evidence",
                 "visit_context",
+                "news_material_cards",
                 "marketing_inferences_to_verify",
             },
         )
@@ -426,6 +472,44 @@ class WebUiTests(unittest.TestCase):
         )
         self.assertEqual(marketing_brief["visit_context"]["label"], "편의·방문 상황")
         self.assertEqual(marketing_brief["visit_context"]["amenities"], ["단체석", "포장", "예약", "주차"])
+        material_cards = marketing_brief["news_material_cards"]
+        self.assertEqual(material_cards["label"], "12개월 새소식 소재")
+        self.assertEqual(len(material_cards["items"]), 12)
+        self.assertEqual([item["month_label"] for item in material_cards["items"]], [f"{month}월" for month in range(1, 13)])
+        combined_material_text = json.dumps(material_cards, ensure_ascii=False)
+        self.assertIn("해봄식당", combined_material_text)
+        self.assertIn("한식", combined_material_text)
+        self.assertIn("예약", combined_material_text)
+        self.assertIn("12월", combined_material_text)
+        for hidden_context in (
+            "감성 에세이형",
+            "생활감",
+            "레퍼런스 감성",
+            "베끼지 않고",
+            "draft_direction",
+            "fit_reason",
+            "title_candidates",
+            "usable_facts",
+            "avoid",
+            "mood",
+        ):
+            self.assertNotIn(hidden_context, combined_material_text)
+        for awkward in ("확인됩니다", "정보가 확인됩니다", "소식을 확인해 보세요", "새소식을 전합니다"):
+            self.assertNotIn(awkward, combined_material_text)
+        for item in material_cards["items"]:
+            self.assertEqual(
+                set(item),
+                {
+                    "month",
+                    "month_label",
+                    "title",
+                    "body",
+                    "evidence",
+                },
+            )
+            self.assertGreaterEqual(len(item["title"]), 5)
+            self.assertGreaterEqual(len(item["body"]), 20)
+            self.assertTrue(item["evidence"])
         inferences = marketing_brief["marketing_inferences_to_verify"]
         self.assertEqual(inferences["label"], "확인이 필요한 추론")
         self.assertEqual(len(inferences["items"]), 3)
@@ -447,7 +531,77 @@ class WebUiTests(unittest.TestCase):
         calendar = self.decode_json(body)
         self.assertEqual(status, 200)
         self.assertEqual(calendar["identity_evidence"], "PUBLIC_PAGE")
-        self.assertEqual(len(calendar["months"]), 3)
+        self.assertEqual(len(calendar["months"]), 12)
+
+        calendar_identity = {
+            key: identity[key]
+            for key in (
+                "research_id",
+                "owner_facts_revision",
+                "public_place_id",
+                "canonical_url",
+                "observed_at_utc",
+                "display_name",
+                "category",
+                "description",
+                "address",
+                "offerings",
+                "source_claims",
+                "identity_keywords",
+                "tone",
+                "status",
+            )
+        } | {"confirmed": True}
+        status, _, body = self.request(
+            "POST",
+            "/api/calendar",
+            {
+                "identity": calendar_identity,
+                "start_month": "2026-11",
+                "forbidden_terms": [],
+            },
+            self.json_headers,
+        )
+        calendar = self.decode_json(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(calendar["months"]), 12)
+
+    def test_news_material_cards_keep_report_tone_out_of_customer_copy(self):
+        identity = {
+            "display_name": "막삼가 을지로",
+            "category": "육류,고기요리",
+            "description": "을지로 막창 맛집 막삼가는 을지로3가역 2호선 11번출구에서 도보 단 1분, 110m 거리에 위치해 있습니다.",
+            "address": "서울 중구 수표로 48-1 1,2층",
+            "offerings": [],
+            "identity_keywords": ["육류,고기요리"],
+            "amenities": ["단체 이용 가능", "예약", "무선 인터넷", "남/녀 화장실 구분", "유아의자"],
+            "visitor_review_count": 1289,
+            "blog_review_count": 1128,
+        }
+
+        brief = _marketing_brief(identity, _one_line_identity_candidates(identity))
+        cards = brief["news_material_cards"]["items"]
+        combined_text = json.dumps(cards, ensure_ascii=False)
+
+        self.assertGreaterEqual(len(cards), 12)
+        self.assertEqual([item["month_label"] for item in cards], [f"{month}월" for month in range(1, 13)])
+        self.assertNotIn("1분에서", combined_text)
+        self.assertNotIn("을지로 막창이", combined_text)
+        self.assertNotIn("확인됩니다", combined_text)
+        self.assertNotIn("정보가 확인됩니다", combined_text)
+        self.assertNotIn("예약가", combined_text)
+        self.assertNotIn("예약를", combined_text)
+        self.assertNotIn("감성 에세이형", combined_text)
+        self.assertNotIn("생활감", combined_text)
+        self.assertNotIn("레퍼런스", combined_text)
+        self.assertNotIn("베끼지 않고", combined_text)
+        self.assertNotIn("draft_direction", combined_text)
+        self.assertIn("도보 1분", combined_text)
+        self.assertIn("막삼가 을지로", combined_text)
+        self.assertIn("미리 살펴봐", combined_text)
+        self.assertIn("먼저 챙겨", combined_text)
+        self.assertIn("불판", combined_text)
+        self.assertIn("골목", combined_text)
 
     def test_research_rejects_har_payload_because_runtime_uses_registered_template(self):
         status, _, body = self.request(
@@ -471,7 +625,29 @@ class WebUiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(self.decode_json(body)["code"], "INVALID_PUBLIC_PLACE_URL")
 
-    def test_research_then_confirmed_identity_generates_three_months_through_http(self):
+    def test_research_runtime_failure_returns_pcmap_identity_not_generic_500(self):
+        class FailingRuntime:
+            def research(self, url):
+                raise RegisteredPlaceApiRuntimeError("all runtime templates failed")
+
+        self.server.research_service = StoreResearchService(
+            fetcher=FixtureFetcher(), api_runtime=FailingRuntime()
+        )
+        status, _, body = self.request(
+            "POST",
+            "/api/research",
+            {"url": "https://map.naver.com/p/entry/place/2058545204"},
+            self.json_headers,
+        )
+        data = self.decode_json(body)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(data["identity"]["status"], "NEEDS_CONFIRMATION")
+        self.assertEqual(data["identity"]["public_place_id"], "2058545204")
+        self.assertEqual(data["identity"]["display_name"], "해봄식당")
+        self.assertNotEqual(data.get("code"), "REQUEST_ERROR")
+
+    def test_research_then_confirmed_identity_generates_twelve_months_through_http(self):
         url = "https://m.place.naver.com/restaurant/1234567890/home"
         status, _, body = self.request("POST", "/api/research", self.research_payload(url), self.json_headers)
         self.assertEqual(status, 200)
@@ -493,8 +669,24 @@ class WebUiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         calendar = self.decode_json(body)
         self.assertEqual(calendar["scope"], "PREVIEW_ONLY")
-        self.assertEqual([item["year_month"] for item in calendar["months"]], ["2026-11", "2026-12", "2027-01"])
-        self.assertEqual(sum(len(item["candidates"]) for item in calendar["months"]), 9)
+        self.assertEqual(
+            [item["year_month"] for item in calendar["months"]],
+            [
+                "2026-11",
+                "2026-12",
+                "2027-01",
+                "2027-02",
+                "2027-03",
+                "2027-04",
+                "2027-05",
+                "2027-06",
+                "2027-07",
+                "2027-08",
+                "2027-09",
+                "2027-10",
+            ],
+        )
+        self.assertEqual(sum(len(item["candidates"]) for item in calendar["months"]), 36)
 
     def test_calendar_without_confirmation_returns_identity_not_confirmed_code(self):
         url = "https://m.place.naver.com/restaurant/1234567890/home"

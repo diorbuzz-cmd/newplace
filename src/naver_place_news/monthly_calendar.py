@@ -36,6 +36,7 @@ _IDENTITY_KEYS = frozenset(
 _CLAIM_KEYS = frozenset(("claim_id", "field", "text", "source_url", "evidence_type"))
 _ALLOWED_FIELDS = frozenset(("NAME", "CATEGORY", "DESCRIPTION", "ADDRESS", "OFFERING"))
 _STYLES = ("FRIENDLY", "INFORMATIONAL", "CALL_TO_ACTION")
+_MONTH_PREVIEW_COUNT = 12
 _DEFAULT_BLOCKED = (
     "최고",
     "무조건",
@@ -173,9 +174,9 @@ class MonthlyCalendarRequest:
             raise ValueError("start_month must be YYYY-MM")
         start_year = int(month_match.group(1))
         start_month_number = int(month_match.group(2))
-        end_year, _ = _add_months(start_year, start_month_number, 2)
+        end_year, _ = _add_months(start_year, start_month_number, _MONTH_PREVIEW_COUNT - 1)
         if start_year < 1 or end_year > 9999:
-            raise ValueError("start_month exceeds the supported three-month range")
+            raise ValueError("start_month exceeds the supported twelve-month range")
         forbidden = _string_list("forbidden_terms", value["forbidden_terms"], 50, 100, allow_empty=True)
         return cls(identity, start_month, forbidden)
 
@@ -184,7 +185,7 @@ class MonthlyPreviewGenerator:
     def generate(self, request: MonthlyCalendarRequest) -> dict[str, object]:
         year, month = map(int, request.start_month.split("-"))
         months: list[dict[str, object]] = []
-        for offset in range(3):
+        for offset in range(_MONTH_PREVIEW_COUNT):
             current_year, current_month = _add_months(year, month, offset)
             year_month = f"{current_year:04d}-{current_month:02d}"
             theme, selected_claims = self._theme(request.identity, offset)
@@ -210,24 +211,31 @@ class MonthlyPreviewGenerator:
             _claim(identity.source_claims, "NAME", identity.display_name),
             _claim(identity.source_claims, "CATEGORY", identity.category),
         )
-        if offset == 0 and identity.description:
-            return "매장 이야기", base + (_claim(identity.source_claims, "DESCRIPTION", identity.description),)
-        if offset == 0:
-            return "매장 한눈에 보기", base
-        if offset == 1 and identity.offerings:
-            offering = _preferred_offering(identity)
-            return "대표 상품·서비스", base + (_claim(identity.source_claims, "OFFERING", offering),)
-        if offset == 1 and identity.description:
-            return "매장 특징", base + (_claim(identity.source_claims, "DESCRIPTION", identity.description),)
-        if offset == 1:
-            return "업종과 특징", base
-        if offset == 2 and identity.address:
+        pattern = offset % 6
+        if pattern in {0, 5} and identity.description:
+            label = "매장 이야기" if pattern == 0 else "이달의 매장 소개"
+            return label, base + (_claim(identity.source_claims, "DESCRIPTION", identity.description),)
+        if pattern in {1, 4} and identity.offerings:
+            offering = _preferred_offering(identity) if pattern == 1 else identity.offerings[min(1, len(identity.offerings) - 1)]
+            label = "대표 상품·서비스" if pattern == 1 else "또 다른 상품·서비스"
+            return label, base + (_claim(identity.source_claims, "OFFERING", offering),)
+        if pattern == 2 and identity.address:
             return "찾아오는 길", base + (_claim(identity.source_claims, "ADDRESS", identity.address),)
-        if offset == 2 and len(identity.offerings) > 1:
-            return "또 다른 상품·서비스", base + (_claim(identity.source_claims, "OFFERING", identity.offerings[1]),)
-        if offset == 2 and identity.description:
-            return "이달의 매장 소개", base + (_claim(identity.source_claims, "DESCRIPTION", identity.description),)
-        return "방문 전 참고", base
+        if pattern == 3 and identity.description:
+            return "매장 특징", base + (_claim(identity.source_claims, "DESCRIPTION", identity.description),)
+        if pattern == 4 and identity.description:
+            return "방문 전 참고", base + (_claim(identity.source_claims, "DESCRIPTION", identity.description),)
+        if pattern == 5 and identity.address:
+            return "방문 전 위치 확인", base + (_claim(identity.source_claims, "ADDRESS", identity.address),)
+        fallback_labels = (
+            "매장 한눈에 보기",
+            "업종과 특징",
+            "방문 전 참고",
+            "매장 기본 안내",
+            "이달의 참고사항",
+            "처음 방문 안내",
+        )
+        return fallback_labels[pattern], base
 
     @staticmethod
     def _candidate(

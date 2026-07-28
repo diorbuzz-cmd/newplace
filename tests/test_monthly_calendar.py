@@ -95,12 +95,28 @@ class MonthlyCalendarTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "evidence_type"):
             self.request(identity=self.identity | {"source_claims": wrong_evidence_claims})
 
-    def test_generates_three_months_and_three_required_styles_across_year_boundary(self):
+    def test_generates_twelve_months_and_three_required_styles_across_year_boundary(self):
         result = MonthlyPreviewGenerator().generate(self.request())
 
         self.assertEqual(result["scope"], "PREVIEW_ONLY")
-        self.assertEqual([month["year_month"] for month in result["months"]], ["2026-11", "2026-12", "2027-01"])
-        self.assertEqual(len(result["months"]), 3)
+        self.assertEqual(
+            [month["year_month"] for month in result["months"]],
+            [
+                "2026-11",
+                "2026-12",
+                "2027-01",
+                "2027-02",
+                "2027-03",
+                "2027-04",
+                "2027-05",
+                "2027-06",
+                "2027-07",
+                "2027-08",
+                "2027-09",
+                "2027-10",
+            ],
+        )
+        self.assertEqual(len(result["months"]), 12)
         required = {"FRIENDLY", "INFORMATIONAL", "CALL_TO_ACTION"}
         all_ids = []
         for month in result["months"]:
@@ -113,7 +129,7 @@ class MonthlyCalendarTests(unittest.TestCase):
                 self.assertTrue(candidate["facts_used"])
                 self.assertTrue(all(len(claim_id) == 64 for claim_id in candidate["facts_used"]))
                 self.assertTrue(candidate["operator_checks"])
-        self.assertEqual(len(set(all_ids)), 9)
+        self.assertEqual(len(set(all_ids)), 36)
 
     def test_candidates_stay_within_confirmed_facts_and_avoid_ai_hype(self):
         result = MonthlyPreviewGenerator().generate(self.request())
@@ -164,7 +180,7 @@ class MonthlyCalendarTests(unittest.TestCase):
         self.assertIn("된장찌개를", text)
         self.assertIn("찾아오는 길을", text)
 
-    def test_sparse_identity_keeps_three_months_distinct_without_internal_ai_phrases(self):
+    def test_sparse_identity_keeps_twelve_months_distinct_without_internal_ai_phrases(self):
         sparse = self.identity | {
             "description": "",
             "address": "",
@@ -175,8 +191,9 @@ class MonthlyCalendarTests(unittest.TestCase):
         result = MonthlyPreviewGenerator().generate(self.request(identity=sparse))
         themes = [month["theme"] for month in result["months"]]
         friendly_bodies = [month["candidates"][0]["body"] for month in result["months"]]
-        self.assertEqual(len(set(themes)), 3)
-        self.assertEqual(len(set(friendly_bodies)), 3)
+        self.assertEqual(len(themes), 12)
+        self.assertGreaterEqual(len(set(themes)), 6)
+        self.assertEqual(len(set(friendly_bodies)), 12)
         combined = " ".join(friendly_bodies)
         self.assertNotIn("확인된 공개 정보를 기준으로", combined)
         self.assertNotIn("방문 전 최신 매장 정보를 다시 확인", combined)
