@@ -4,6 +4,7 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from importlib.resources import as_file, files
 from pathlib import Path
 from typing import Callable, cast
 from urllib.parse import urlsplit
@@ -20,7 +21,7 @@ from .store_research import (
 
 RUNTIME_CONTRACT_VERSION = "REGISTERED_PLACE_API_RUNTIME_V1"
 PUBLIC_PLACE_ID_PLACEHOLDER = "$PUBLIC_PLACE_ID"
-_DEFAULT_REGISTRY_PATH = Path("var/registered-public-place-api-template.json")
+_PACKAGED_REGISTRY = ("resources", "registered-public-place-api-template.json")
 _ALLOWED_ENDPOINTS = frozenset(
     {
         "https://pcmap-api.place.naver.com/graphql",
@@ -410,8 +411,12 @@ class RegisteredPlaceApiRuntimeClient:
         ]
 
 
-def load_default_registered_runtime(path: str | Path = _DEFAULT_REGISTRY_PATH) -> RegisteredPlaceApiRuntimeClient | None:
+def load_default_registered_runtime(path: str | Path | None = None) -> RegisteredPlaceApiRuntimeClient | None:
     try:
-        return RegisteredPlaceApiRuntimeClient.from_file(path)
+        if path is not None:
+            return RegisteredPlaceApiRuntimeClient.from_file(path)
+        resource = files("naver_place_news").joinpath(*_PACKAGED_REGISTRY)
+        with as_file(resource) as resource_path:
+            return RegisteredPlaceApiRuntimeClient.from_file(resource_path)
     except RegisteredPlaceApiRuntimeNotConfigured:
         return None

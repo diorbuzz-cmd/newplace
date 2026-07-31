@@ -18,6 +18,13 @@ from naver_place_news.web_ui import (
     create_server,
 )
 from naver_place_news.registered_place_api_runtime import RegisteredPlaceApiRuntimeError
+from naver_place_news.subscription_ai import (
+    AiBusy,
+    AiOutputRejected,
+    ProviderExecutionError,
+    ProviderLoginRequired,
+    ProviderUnavailable,
+)
 from naver_place_news.store_research import (
     FetchedPage,
     StoreResearchService,
@@ -151,13 +158,104 @@ class FixtureFetcher:
         return FetchedPage(html, url)
 
 
+class FakeSubscriptionAiService:
+    def __init__(self):
+        self.calls = []
+        self.next_error = None
+        self.status_calls = 0
+
+    def provider_statuses(self):
+        self.status_calls += 1
+        return [
+            {"provider": "codex", "label": "Codex", "status": "READY"},
+            {"provider": "claude", "label": "Claude", "status": "LOGIN_REQUIRED"},
+        ]
+
+    def start_login(self, provider_id):
+        self.calls.append(("login", {"provider_id": provider_id}))
+        if self.next_error is not None:
+            raise self.next_error
+        return {"provider": provider_id, "status": "LOGIN_STARTED"}
+
+    def generate_materials(self, **payload):
+        self.calls.append(("generate", payload))
+        if self.next_error is not None:
+            raise self.next_error
+        if not payload["answers"]:
+            return {
+                "status": "NEEDS_INPUT",
+                "scope": "PREVIEW_ONLY",
+                "provider": payload["provider_id"],
+                "model": None,
+                "input_hash": "a" * 64,
+                "prompt_version": "subscription-ai-materials.v1",
+                "schema_version": "material-plan.v1",
+                "automatic_fallback": False,
+                "questions": [
+                    {
+                        "question_id": "signature",
+                        "question": "가장 알리고 싶은 메뉴는 무엇인가요?",
+                        "reason": "매장 고유 소재가 필요합니다.",
+                    }
+                ],
+                "materials": [],
+            }
+        return {
+            "status": "READY",
+            "scope": "PREVIEW_ONLY",
+            "provider": payload["provider_id"],
+            "model": "fake-subscription",
+            "input_hash": "b" * 64,
+            "prompt_version": "subscription-ai-materials.v1",
+            "schema_version": "material-plan.v1",
+            "automatic_fallback": False,
+            "questions": [],
+            "materials": [
+                {
+                    "month": month,
+                    "month_label": f"{month}월",
+                    "title": f"{month}월 해봄식당 제철 한 끼",
+                    "body": f"해봄식당의 제철 비빔밥을 담은 {month}월 식탁 이야기입니다.",
+                    "evidence_ids": ["name-claim", "offering-claim"],
+                }
+                for month in range(1, 13)
+            ],
+        }
+
+    def regenerate_month(self, **payload):
+        self.calls.append(("regenerate", payload))
+        if self.next_error is not None:
+            raise self.next_error
+        month = payload["month"]
+        return {
+            "status": "READY",
+            "scope": "PREVIEW_ONLY",
+            "provider": payload["provider_id"],
+            "model": "fake-subscription",
+            "input_hash": "c" * 64,
+            "prompt_version": "subscription-ai-materials.v1",
+            "schema_version": "material-plan.v1",
+            "automatic_fallback": False,
+            "questions": [],
+            "material": {
+                "month": month,
+                "month_label": f"{month}월",
+                "title": f"{month}월 해봄식당 새 제철 한 끼",
+                "body": f"해봄식당의 제철 비빔밥으로 다시 만든 {month}월 식탁 이야기입니다.",
+                "evidence_ids": ["name-claim", "offering-claim"],
+            },
+        }
+
+
 class WebUiTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=".")
+        self.ai_service = FakeSubscriptionAiService()
         self.server = create_server(
             Path(self.temp.name) / "ui.sqlite3",
             port=0,
             research_service=FakeResearchService(),
+            subscription_ai_service=self.ai_service,
         )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -220,15 +318,230 @@ class WebUiTests(unittest.TestCase):
     def research_payload(self, url):
         return {"url": url}
 
+    def researched_identity(self):
+        status, _, body = self.request(
+            "POST",
+            "/api/research",
+            self.research_payload("https://m.place.naver.com/restaurant/1234567890/home"),
+            self.json_headers,
+        )
+        self.assertEqual(status, 200)
+        identity = self.decode_json(body)["identity"]
+        identity["confirmed"] = True
+        return identity
+
     def test_server_binds_only_to_loopback_constant(self):
         self.assertEqual(HOST, "127.0.0.1")
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
+
+    def test_ai_provider_status_endpoint_exposes_only_safe_status(self):
+        status, _, body = self.request(
+            "GET",
+            "/api/ai/providers",
+            headers={"Host": f"127.0.0.1:{self.port}"},
+        )
+        payload = self.decode_json(body)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(set(payload), {"scope", "selection_mode", "credential_capture", "providers"})
+        self.assertEqual(payload["selection_mode"], "MANUAL_NO_AUTO_FALLBACK")
+        self.assertEqual(payload["scope"], "PREVIEW_ONLY")
+        self.assertIs(payload["credential_capture"], False)
+        self.assertEqual(payload["providers"][0]["status"], "READY")
+        self.assertEqual(payload["providers"][1]["status"], "LOGIN_REQUIRED")
+        self.assertTrue(all(set(provider) == {"provider", "label", "status"} for provider in payload["providers"]))
+        serialized = json.dumps(payload, ensure_ascii=False).casefold()
+        self.assertNotIn("token", serialized)
+        self.assertNotIn("account", serialized)
+        self.assertNotIn("path", serialized)
+
+    def test_provider_login_starts_only_after_explicit_post_for_selected_provider(self):
+        before = len(self.ai_service.calls)
+        status, _, body = self.request(
+            "POST",
+            "/api/ai/providers/login",
+            {"provider": "claude"},
+            self.json_headers,
+        )
+        payload = self.decode_json(body)
+
+        self.assertEqual(status, 202)
+        self.assertEqual(payload, {"provider": "claude", "status": "LOGIN_STARTED", "scope": "LOCAL_AUTH_ONLY"})
+        self.assertEqual(self.ai_service.calls[before:], [("login", {"provider_id": "claude"})])
+
+        bad_status, _, bad_body = self.request(
+            "POST",
+            "/api/ai/providers/login",
+            {"provider": "other"},
+            self.json_headers,
+        )
+        self.assertEqual(bad_status, 400)
+        self.assertEqual(self.decode_json(bad_body)["code"], "INVALID_AI_PROVIDER")
+        self.assertEqual(len(self.ai_service.calls), before + 1)
+
+    def test_provider_login_rejects_missing_origin_without_starting_process(self):
+        before = len(self.ai_service.calls)
+
+        status, _, _ = self.request(
+            "POST",
+            "/api/ai/providers/login",
+            {"provider": "claude"},
+            {
+                "Host": f"127.0.0.1:{self.port}",
+                "Content-Type": "application/json",
+            },
+        )
+
+        self.assertEqual(status, 403)
+        self.assertEqual(len(self.ai_service.calls), before)
+
+    def test_provider_status_rejects_cross_site_fetch_metadata_before_subprocess(self):
+        before = self.ai_service.status_calls
+
+        status, _, _ = self.request(
+            "GET",
+            "/api/ai/providers",
+            headers={
+                "Host": f"127.0.0.1:{self.port}",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+
+        self.assertEqual(status, 403)
+        self.assertEqual(self.ai_service.status_calls, before)
+
+    def test_ai_materials_returns_questions_only_when_selected_service_needs_input(self):
+        identity = self.researched_identity()
+        status, _, body = self.request(
+            "POST",
+            "/api/ai/materials",
+            {
+                "provider": "codex",
+                "identity": identity,
+                "answers": [],
+                "forbidden_terms": [],
+            },
+            self.json_headers,
+        )
+        payload = self.decode_json(body)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "NEEDS_INPUT")
+        self.assertEqual(len(payload["questions"]), 1)
+        self.assertEqual(payload["materials"], [])
+        self.assertFalse(payload["automatic_fallback"])
+        call_name, call_payload = self.ai_service.calls[-1]
+        self.assertEqual(call_name, "generate")
+        self.assertEqual(call_payload["provider_id"], "codex")
+        self.assertEqual(call_payload["identity"]["display_name"], "해봄식당")
+
+    def test_ai_materials_rejects_research_snapshot_tampering_before_service_call(self):
+        identity = self.researched_identity()
+        identity["display_name"] = "다른매장"
+        before = len(self.ai_service.calls)
+
+        status, _, body = self.request(
+            "POST",
+            "/api/ai/materials",
+            {
+                "provider": "codex",
+                "identity": identity,
+                "answers": [],
+                "forbidden_terms": [],
+            },
+            self.json_headers,
+        )
+
+        self.assertEqual(status, 409)
+        self.assertEqual(self.decode_json(body)["code"], "RESEARCH_SNAPSHOT_MISMATCH")
+        self.assertEqual(len(self.ai_service.calls), before)
+
+    def test_ai_month_regeneration_passes_target_month_and_preserves_existing_list(self):
+        identity = self.researched_identity()
+        existing = [
+            {
+                "month": month,
+                "title": f"{month}월 해봄식당 제철 한 끼",
+                "body": f"해봄식당의 제철 비빔밥 {month}월 이야기입니다.",
+            }
+            for month in range(1, 13)
+        ]
+        status, _, body = self.request(
+            "POST",
+            "/api/ai/materials/regenerate",
+            {
+                "provider": "claude",
+                "identity": identity,
+                "answers": [{"question_id": "signature", "answer": "제철 식재료를 먼저 이야기합니다."}],
+                "forbidden_terms": [],
+                "month": 5,
+                "existing_materials": existing,
+                "user_direction": "예약 이야기는 빼 주세요.",
+            },
+            self.json_headers,
+        )
+        payload = self.decode_json(body)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["material"]["month"], 5)
+        call_name, call_payload = self.ai_service.calls[-1]
+        self.assertEqual(call_name, "regenerate")
+        self.assertEqual(call_payload["provider_id"], "claude")
+        self.assertEqual(call_payload["month"], 5)
+        self.assertEqual(len(call_payload["existing_materials"]), 12)
+
+    def test_ai_errors_are_sanitized_and_never_trigger_other_provider(self):
+        identity = self.researched_identity()
+        request_payload = {
+            "provider": "claude",
+            "identity": identity,
+            "answers": [],
+            "forbidden_terms": [],
+        }
+        cases = (
+            (ProviderLoginRequired("secret"), 409, "AI_LOGIN_REQUIRED"),
+            (ProviderUnavailable("secret"), 503, "AI_PROVIDER_UNAVAILABLE"),
+            (ProviderExecutionError("secret"), 503, "AI_PROVIDER_FAILED"),
+            (AiOutputRejected("secret"), 422, "AI_OUTPUT_REJECTED"),
+            (AiBusy("secret"), 409, "AI_BUSY"),
+        )
+        for error, expected_status, expected_code in cases:
+            with self.subTest(code=expected_code):
+                self.ai_service.next_error = error
+                before = len(self.ai_service.calls)
+                status, _, body = self.request(
+                    "POST",
+                    "/api/ai/materials",
+                    request_payload,
+                    self.json_headers,
+                )
+                payload = self.decode_json(body)
+                self.assertEqual(status, expected_status)
+                self.assertEqual(payload["code"], expected_code)
+                self.assertNotIn("secret", json.dumps(payload, ensure_ascii=False))
+                self.assertEqual(len(self.ai_service.calls), before + 1)
+        self.ai_service.next_error = None
 
     def test_create_server_can_wire_registered_api_runtime_into_default_research_service(self):
         runtime = object()
         server = create_server(Path(self.temp.name) / "runtime.sqlite3", port=0, api_runtime=runtime)
         try:
             self.assertIs(server.research_service.api_runtime, runtime)
+        finally:
+            server.server_close()
+
+    def test_create_server_uses_app_data_directory_for_default_ai_scratch(self):
+        app_data = Path(self.temp.name).resolve() / "NaverPlaceNews"
+        server = create_server(
+            Path(self.temp.name) / "runtime.sqlite3",
+            port=0,
+            research_service=FakeResearchService(),
+            app_data_dir=app_data,
+        )
+        try:
+            providers = server.subscription_ai_service.providers
+            self.assertEqual(providers["codex"].scratch_root, app_data / "runtime" / "ai")
+            self.assertEqual(providers["claude"].scratch_root, app_data / "runtime" / "ai")
         finally:
             server.server_close()
 
@@ -250,27 +563,54 @@ class WebUiTests(unittest.TestCase):
         self.assertIn("calendar-status-pass", payload["required_dom_ids"])
         self.assertIn("calendar-modal", payload["required_dom_ids"])
         self.assertIn("modal-register-button", payload["required_dom_ids"])
+        self.assertIn("month-selector", payload["required_dom_ids"])
+        self.assertIn("smartplace-composer", payload["required_dom_ids"])
+        self.assertIn("composer-category-tabs", payload["required_dom_ids"])
+        self.assertIn("media-upload", payload["required_dom_ids"])
+        self.assertIn("media-preview", payload["required_dom_ids"])
+        self.assertIn("composer-title", payload["required_dom_ids"])
+        self.assertIn("composer-body", payload["required_dom_ids"])
+        self.assertIn("composer-title-count", payload["required_dom_ids"])
+        self.assertIn("composer-body-count", payload["required_dom_ids"])
+        self.assertIn("composer-schedule-toggle", payload["required_dom_ids"])
+        self.assertIn("composer-notice-toggle", payload["required_dom_ids"])
+        self.assertIn("generation-mode-ai", payload["required_dom_ids"])
+        self.assertIn("ai-provider-codex", payload["required_dom_ids"])
+        self.assertIn("ai-provider-claude", payload["required_dom_ids"])
         self.assertNotIn("store-thumbnail", payload["required_dom_ids"])
         self.assertNotIn("modal-image", payload["required_dom_ids"])
+        self.assertIn("generate-form", payload["forbidden_dom_ids"])
+        self.assertIn("candidate-section", payload["forbidden_dom_ids"])
+        self.assertIn("result-section", payload["forbidden_dom_ids"])
         self.assertIn("news_material_cards", payload["marketing_brief_sections"])
         self.assertNotIn("marketing_formula_sentences", payload["marketing_brief_sections"])
         self.assertIn("har_file", payload["forbidden_dom_ids"])
         self.assertIn("identity_description", payload["forbidden_dom_ids"])
         self.assertIn("identity_address", payload["forbidden_dom_ids"])
         self.assertFalse(payload["runtime_har_upload_required"])
+        self.assertEqual(payload["subscription_ai"]["providers"], ["codex", "claude"])
+        self.assertEqual(payload["subscription_ai"]["max_question_answers"], 3)
+        self.assertFalse(payload["subscription_ai"]["automatic_fallback"])
+        self.assertEqual(payload["subscription_ai"]["scope"], "PREVIEW_ONLY")
+        self.assertEqual(payload["subscription_ai"]["materials_route"], "/api/ai/materials")
+        self.assertEqual(
+            payload["subscription_ai"]["regenerate_route"], "/api/ai/materials/regenerate"
+        )
 
     def test_get_root_is_single_screen_with_accessible_safety_ui_and_security_headers(self):
         status, headers, body = self.request("GET", "/", headers={"Host": f"127.0.0.1:{self.port}"})
         text = body.decode("utf-8")
         self.assertEqual(status, 200)
-        self.assertIn("자료", text)
-        self.assertIn("확인된 사실", text)
-        self.assertIn("금지어", text)
-        self.assertIn("1단계", text)
-        self.assertIn("2단계", text)
-        self.assertIn("3단계", text)
+        self.assertNotIn("확인된 자료를 직접 입력해 DRAFT 만들기", text)
+        self.assertNotIn('id="generate-form"', text)
+        self.assertNotIn('id="candidate-section"', text)
+        self.assertNotIn('id="result-section"', text)
+        self.assertNotIn('id="material"', text)
+        self.assertNotIn('id="facts"', text)
+        self.assertNotIn('id="forbidden_terms"', text)
+        self.assertNotIn("후보 3개 만들기", text)
+        self.assertNotIn("선택한 후보 저장", text)
         self.assertIn("승인·예약·게시하지 않습니다", text)
-        self.assertIn('type="radio"', text)
         self.assertIn('<link rel="icon" href="data:,">', text)
         self.assertNotIn('href="http', text)
         self.assertNotIn('src="http', text)
@@ -280,16 +620,108 @@ class WebUiTests(unittest.TestCase):
         self.assertEqual(headers["Referrer-Policy"], "no-referrer")
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
         self.assertNotIn("pstatic", headers["Content-Security-Policy"])
-        self.assertIn('aria-current="step"', text)
         self.assertIn('tabindex="-1"', text)
-        self.assertIn("generationSequence", text)
-        self.assertIn("selectedSaved", text)
-        self.assertIn("error.status===409", text)
-        self.assertIn("이미 저장된 초안입니다", text)
+        self.assertNotIn("generationSequence", text)
+        self.assertNotIn("selectedSaved", text)
+        self.assertNotIn("이미 저장된 초안입니다", text)
         self.assertIn("prefers-reduced-motion: reduce", text)
-        self.assertIn("운영자 확인", text)
-        self.assertIn("candidate.operator_checks", text)
+        self.assertIn("발행 전 사람 확인", text)
+        self.assertNotIn("candidate.operator_checks", text)
         self.assertIn(".preview-card small{display:block;overflow-wrap:anywhere}", text)
+
+    def test_root_uses_toss_friendly_fintech_design_contract(self):
+        status, _, body = self.request("GET", "/", headers={"Host": f"127.0.0.1:{self.port}"})
+        text = body.decode("utf-8")
+
+        self.assertEqual(status, 200)
+        self.assertIn("<!-- insane-design: toss (2026-07-30) -->", text)
+        self.assertIn("--toss-font-family", text)
+        self.assertIn("Toss Product Sans", text)
+        self.assertIn("--toss-blue:#3182F6", text)
+        self.assertIn("--toss-bg:#F9FAFB", text)
+        self.assertIn("--toss-text:#191F28", text)
+        self.assertIn("--toss-radius-control:12px", text)
+        self.assertIn("--toss-radius-card:24px", text)
+        self.assertIn("--toss-shadow-card:0 8px 24px rgba(0,27,55,.08)", text)
+        self.assertIn("toss-shell", text)
+        self.assertIn("Friendly Fintech", text)
+        self.assertIn("background:var(--toss-blue)", text)
+        self.assertNotIn("insane-design: stripe", text)
+        self.assertNotIn("--hds-color-brand-600", text)
+        self.assertNotIn("sohne-var", text)
+        self.assertNotIn("#533AFD", text)
+        self.assertNotIn("rgba(255,97,24", text)
+
+    def test_root_uses_visibly_distinct_toss_app_structure(self):
+        status, _, body = self.request("GET", "/", headers={"Host": f"127.0.0.1:{self.port}"})
+        text = body.decode("utf-8")
+
+        self.assertEqual(status, 200)
+        self.assertIn('data-design-version="toss-v2"', text)
+        self.assertIn('class="toss-app-frame"', text)
+        self.assertIn('class="toss-hero-copy"', text)
+        self.assertIn('class="toss-hero-visual"', text)
+        self.assertIn('class="toss-trust-row"', text)
+        self.assertIn('class="toss-step-dock"', text)
+        self.assertIn('class="toss-orbit-badge"', text)
+        self.assertIn("TOSS UI · FRIENDLY FINTECH", text)
+
+    def test_root_exposes_manual_template_codex_claude_generation_and_three_question_contract(self):
+        status, _, body = self.request("GET", "/", headers={"Host": f"127.0.0.1:{self.port}"})
+        text = body.decode("utf-8")
+
+        self.assertEqual(status, 200)
+        for marker in (
+            'id="generation-mode-template"',
+            'id="generation-mode-ai"',
+            'id="ai-controls"',
+            'id="ai-provider-codex"',
+            'id="ai-provider-claude"',
+            'id="ai-generate-button"',
+            'id="ai-question-form"',
+            'id="ai-question-list"',
+            'id="ai-regenerate-direction"',
+            'id="ai-error"',
+            'id="ai-loading"',
+            "/api/ai/providers",
+            "/api/ai/materials",
+            "/api/ai/materials/regenerate",
+            "questions.slice(0,3)",
+            "ai-regenerate-month",
+            "PREVIEW_ONLY",
+            "AI를 자동으로 바꾸지 않습니다",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, text)
+        self.assertIn("기존 방식", text)
+        self.assertIn("Codex", text)
+        self.assertIn("Claude", text)
+        self.assertNotIn("autoFallbackProvider", text)
+
+    def test_root_exposes_first_run_subscription_setup_before_store_research(self):
+        status, _, body = self.request("GET", "/", headers={"Host": f"127.0.0.1:{self.port}"})
+        text = body.decode("utf-8")
+
+        self.assertEqual(status, 200)
+        for marker in (
+            'id="ai-setup-panel"',
+            'id="ai-setup-summary"',
+            'id="setup-codex-status"',
+            'id="setup-codex-action"',
+            'id="setup-claude-status"',
+            'id="setup-claude-action"',
+            'id="setup-refresh-status"',
+            'id="setup-message"',
+            "각자의 AI 구독을 이 컴퓨터에서 사용합니다",
+            "로그인 정보는 이 앱에 저장하지 않습니다",
+            "공식 CLI 설치가 필요합니다",
+            "/api/ai/providers/login",
+            "function startProviderLogin",
+            "loadAiProviders();",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, text)
+        self.assertNotIn("startProviderLogin('codex');startProviderLogin('claude')", text)
 
     def test_root_contains_url_only_template_research_flow_and_keeps_preview_controls(self):
         status, _, body = self.request("GET", "/", headers={"Host": f"127.0.0.1:{self.port}"})
@@ -326,7 +758,7 @@ class WebUiTests(unittest.TestCase):
             "openCalendarModal(month)",
             "스마트플레이스 미리보기",
             "네이버에 발행하지 않음",
-            "각 초안의 근거와 QA를 확인하고",
+            "각 월의 제목·본문·사진을 확인하고",
             "PREVIEW_ONLY",
             "이 정체성으로 12개월 초안 만들기",
             "post('/api/calendar'",
@@ -334,6 +766,32 @@ class WebUiTests(unittest.TestCase):
             "refreshIdentityForCalendar()",
             "error.code==='RESEARCH_SNAPSHOT_MISMATCH'",
             "조사 결과를 새로 확인하는 중입니다",
+            'id="month-selector"',
+            'id="smartplace-composer"',
+            'id="composer-category-tabs"',
+            'id="media-upload" type="file" accept="image/*,video/*" multiple',
+            'id="media-preview"',
+            'id="composer-title"',
+            'maxlength="40" minlength="5"',
+            'id="composer-body"',
+            'maxlength="1000" minlength="10"',
+            'id="composer-title-count"',
+            'id="composer-body-count"',
+            'id="composer-schedule-toggle"',
+            'id="composer-notice-toggle"',
+            "사진·동영상을 올리고",
+            "업로드 가능한 사진 및 동영상 파일 형식",
+            "고객에게 알리고 싶은 공지, 소식, 근황을 자유롭게 적어주세요.",
+            "일정을 설정할 수 있어요",
+            "공지로 등록하시겠어요?",
+            "사진은 이 브라우저에서만 미리보기로 보관됩니다",
+            "function selectMonthDraft",
+            "function saveCurrentComposerDraft",
+            "function renderSmartplaceComposer",
+            "function renderMediaPreview",
+            "FileReader",
+            "monthlyEditorState",
+            "currentNewsMaterialCards",
         ):
             self.assertIn(marker, text)
         self.assertNotIn("12개월 초안 생성은 다음 단계에서 연결됩니다", text)
@@ -363,6 +821,9 @@ class WebUiTests(unittest.TestCase):
             "item.label||",
             "item.mood",
             "근거: ",
+            "각 초안의 근거와 QA를 확인하고",
+            "근거 ·",
+            "운영자 확인 ·",
             "return {...identityPreview",
         ):
             self.assertNotIn(removed_marker, text)
@@ -481,19 +942,20 @@ class WebUiTests(unittest.TestCase):
         self.assertIn("한식", combined_material_text)
         self.assertIn("예약", combined_material_text)
         self.assertIn("12월", combined_material_text)
-        for hidden_context in (
+        forbidden_visible_markers = (
             "감성 에세이형",
             "생활감",
             "레퍼런스 감성",
             "베끼지 않고",
             "draft_direction",
-            "fit_reason",
             "title_candidates",
+            "fit_reason",
             "usable_facts",
-            "avoid",
-            "mood",
-        ):
-            self.assertNotIn(hidden_context, combined_material_text)
+            "근거 ·",
+            "운영자 확인 ·",
+        )
+        for marker in forbidden_visible_markers:
+            self.assertNotIn(marker, combined_material_text)
         for awkward in ("확인됩니다", "정보가 확인됩니다", "소식을 확인해 보세요", "새소식을 전합니다"):
             self.assertNotIn(awkward, combined_material_text)
         for item in material_cards["items"]:
@@ -1117,12 +1579,18 @@ class WebUiTests(unittest.TestCase):
 
     def test_incomplete_request_body_times_out_instead_of_holding_thread(self):
         self.assertLessEqual(REQUEST_TIMEOUT_SECONDS, 2)
-        request = (
-            f"POST /api/generate HTTP/1.0\r\n"
-            f"Host: 127.0.0.1:{self.port}\r\n"
-            "Content-Type: application/json\r\n"
-            "Content-Length: 100\r\n\r\n{"
-        ).encode("ascii")
+        crlf = bytes((13, 10))
+        request = crlf.join(
+            (
+                b"POST /api/generate HTTP/1.0",
+                f"Host: 127.0.0.1:{self.port}".encode("ascii"),
+                f"Origin: http://127.0.0.1:{self.port}".encode("ascii"),
+                b"Content-Type: application/json",
+                b"Content-Length: 100",
+                b"",
+                b"{",
+            )
+        )
         with socket.create_connection((HOST, self.port), timeout=3) as client:
             client.settimeout(3)
             client.sendall(request)

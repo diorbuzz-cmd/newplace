@@ -353,10 +353,14 @@ def _parse_claims(
         if evidence_type != expected_evidence_type:
             raise ValueError("source claim evidence_type does not match identity status")
         validate_public_place_url(source_url)
-        if source_url != canonical_url:
+        if source_url != canonical_public_place_url(source_url):
+            raise ValueError("source claims must not contain query or fragment")
+        source_place_id = extract_public_place_id(source_url)
+        if public_place_id is not None:
+            if source_place_id != public_place_id:
+                raise ValueError("source claims must belong to the same store ID")
+        elif source_url != canonical_url:
             raise ValueError("source claims must belong to the same store URL")
-        if public_place_id is not None and extract_public_place_id(source_url) != public_place_id:
-            raise ValueError("source claims must belong to the same store ID")
         claim_id = _bounded_string("claim_id", raw["claim_id"], 64)
         if claim_id != claim_id_for(field, text, source_url, evidence_type):
             raise ValueError("source claim_id is invalid")
