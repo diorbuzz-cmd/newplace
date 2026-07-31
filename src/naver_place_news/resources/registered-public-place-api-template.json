@@ -1,0 +1,86 @@
+{
+  "contract_version": "REGISTERED_PLACE_API_RUNTIME_V1",
+  "source": {
+    "kind": "SANITIZED_FROM_OPERATOR_HAR_REQUEST_ONLY",
+    "raw_har_not_copied": true,
+    "response_body_not_saved": true,
+    "individual_review_text_not_saved": true
+  },
+  "templates": [
+    {
+      "template_id": "visitor-review-stats-v1",
+      "status": "ACTIVE",
+      "method": "POST",
+      "endpoint": "https://pcmap-api.place.naver.com/graphql",
+      "headers": {
+        "Origin": "https://pcmap.place.naver.com",
+        "Referer": "https://pcmap.place.naver.com/restaurant/$PUBLIC_PLACE_ID/home",
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7"
+      },
+      "request_template": {
+        "operationName": "getVisitorReviewStats",
+        "query": "query getVisitorReviewStats($id: String, $businessType: String = \"place\") { visitorReviewStats(input: {businessId: $id, businessType: $businessType}) { analysis { menus { label count } votedKeyword { details { displayName count } } } } }",
+        "variables": {
+          "id": "$PUBLIC_PLACE_ID",
+          "businessType": "restaurant"
+        }
+      },
+      "field_paths": {
+        "offerings": [
+          "data",
+          "visitorReviewStats",
+          "analysis",
+          "menus",
+          "*",
+          "label"
+        ],
+        "keyword_reviews": {
+          "items": [
+            "data",
+            "visitorReviewStats",
+            "analysis",
+            "votedKeyword",
+            "details",
+            "*"
+          ],
+          "keyword": [
+            "displayName"
+          ],
+          "count": [
+            "count"
+          ]
+        }
+      }
+    },
+    {
+      "template_id": "ai-briefing-v1",
+      "status": "ACTIVE",
+      "method": "POST",
+      "endpoint": "https://pcmap-api.place.naver.com/graphql",
+      "headers": {
+        "Origin": "https://pcmap.place.naver.com",
+        "Referer": "https://pcmap.place.naver.com/restaurant/$PUBLIC_PLACE_ID/home",
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7"
+      },
+      "request_template": {
+        "operationName": "getAiBriefing",
+        "query": "query getAiBriefing($input: AiBriefingInput) { aiBriefing(input: $input) { textSummaries { sentence } } }",
+        "variables": {
+          "input": {
+            "businessId": "$PUBLIC_PLACE_ID",
+            "businessType": "restaurant"
+          }
+        }
+      },
+      "field_paths": {
+        "ai_briefing": [
+          "data",
+          "aiBriefing",
+          "textSummaries",
+          "*",
+          "sentence"
+        ]
+      }
+    }
+  ]
+}

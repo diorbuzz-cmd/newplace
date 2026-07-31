@@ -69,6 +69,21 @@ class MonthlyCalendarTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.request(identity=self.identity | {"source_claims": []})
 
+    def test_accepts_claim_source_urls_from_the_same_place_id_on_approved_hosts(self):
+        source_url = "https://pcmap.place.naver.com/restaurant/1234567890/home"
+        mixed_host_claims = [dict(claim) for claim in self.identity["source_claims"]]
+        mixed_host_claims[2]["source_url"] = source_url
+        mixed_host_claims[2]["claim_id"] = claim_id_for(
+            mixed_host_claims[2]["field"], mixed_host_claims[2]["text"], source_url
+        )
+
+        request = self.request(identity=self.identity | {"source_claims": mixed_host_claims})
+
+        self.assertEqual(request.identity.public_place_id, "1234567890")
+        self.assertTrue(
+            any(claim.source_url == source_url for claim in request.identity.source_claims)
+        )
+
     def test_rejects_foreign_store_claim_and_tampered_claim_id(self):
         foreign_url = "https://m.place.naver.com/restaurant/9999999999/home"
         foreign_claims = [dict(claim) for claim in self.identity["source_claims"]]

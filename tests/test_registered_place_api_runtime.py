@@ -1,15 +1,50 @@
 import json
+import os
+import tempfile
 import unittest
+from importlib.resources import files
 from io import BytesIO
+from pathlib import Path
 from urllib.error import HTTPError
 
 from naver_place_news.registered_place_api_runtime import (
     RegisteredPlaceApiRuntimeClient,
     RuntimeRequest,
+    load_default_registered_runtime,
 )
 
 
 class RegisteredPlaceApiRuntimeTests(unittest.TestCase):
+    def test_default_runtime_loads_packaged_registry_outside_project_working_directory(self):
+        original = Path.cwd()
+        with tempfile.TemporaryDirectory(dir=".") as temporary:
+            try:
+                os.chdir(temporary)
+                runtime = load_default_registered_runtime()
+            finally:
+                os.chdir(original)
+
+        self.assertIsNotNone(runtime)
+        self.assertEqual(len(runtime.templates), 2)
+
+    def test_packaged_registry_matches_reviewed_source_registry(self):
+        packaged = json.loads(
+            files("naver_place_news")
+            .joinpath("resources", "registered-public-place-api-template.json")
+            .read_text(encoding="utf-8")
+        )
+        reviewed = json.loads(
+            (Path(__file__).resolve().parents[1] / "var" / "registered-public-place-api-template.json").read_text(
+                encoding="utf-8"
+            )
+        )
+
+        self.assertEqual(packaged, reviewed)
+        serialized = json.dumps(packaged, ensure_ascii=False).casefold()
+        self.assertNotIn("authorization", serialized)
+        self.assertNotIn("cookie", serialized)
+        self.assertNotIn("token", serialized)
+
     def test_runtime_applies_place_id_to_registered_template_and_extracts_frontend_fields(self):
         calls = []
 

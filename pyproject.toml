@@ -8,6 +8,9 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = []
 
+[dependency-groups]
+build = ["pyinstaller==6.16.0"]
+
 [project.scripts]
 naver-place-news = "naver_place_news.cli:main"
 naver-place-news-ui = "naver_place_news.web_ui:main"
